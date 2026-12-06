@@ -1678,10 +1678,17 @@ def check_training_data_folder(td_folder: str, meta: dict) -> list:
     return warnings
 
 
-def _make_post_epoch_fn(live_box, validate_ds, param_dict, t0, sample_viz_every_epochs):
+def _kde_blur(vol, kernel):
+    """Same conv3d KDE_loss3D.forward applies before its MSE; vol is (B, D, H, W)."""
+    pad_z = int(np.round((kernel.size(2) - 1) / 2))
+    return F.conv3d(vol.unsqueeze(1), kernel, padding=(pad_z, 0, 0))[:, 0]
+
+
+def _make_post_epoch_fn(live_box, validate_ds, param_dict, t0, sample_viz_every_epochs, loss_fn):
     """Builds the per-epoch callback passed as Trainer.fit(post_epoch_fn=...). Tracks loss/LR
     history and, every sample_viz_every_epochs epochs (or on a new best), renders a fixed
-    validation tile's predicted-vs-ground-truth max-projection (+ a best-effort Jaccard/RMSE
+    validation tile's predicted-vs-ground-truth max-projection, after the loss's own Gaussian
+    KDE blur, i.e. exactly what the MSE compares (+ a best-effort Jaccard/RMSE
     readout) into live_box for the GUI's live monitor. Never raises -- a failure here must not
     interrupt training."""
     device = param_dict['device']
@@ -1727,8 +1734,15 @@ def _make_post_epoch_fn(live_box, validate_ds, param_dict, t0, sample_viz_every_
                 with torch.no_grad():
                     x_t = torch.from_numpy(viz_x).unsqueeze(0).to(device)
                     pred = model(x_t)
-                snapshot['pred_proj'] = pred[0].max(dim=0).values.cpu().numpy()
-                snapshot['target_proj'] = viz_y.max(axis=0)
+                    y_t = torch.from_numpy(viz_y).unsqueeze(0).to(device)
+                    pred_kde = _kde_blur(pred, loss_fn.kernel)
+                    target_kde = _kde_blur(y_t, loss_fn.kernel)
+                snapshot['pred_proj'] = pred_kde[0].max(dim=0).values.cpu().numpy()
+                snapshot['target_proj'] = target_kde[0].max(dim=0).values.cpu().numpy()
+                # conv3d has no xy padding, so the blurred volume is cropped by this much per side
+                xy_crop = (loss_fn.kernel.size(-1) - 1) // 2
+                gt_ids = np.asarray(param_dict['_viz_xyz_ids'])
+                snapshot['gt_xy_proj'] = (gt_ids[:, :2] - xy_crop) if len(gt_ids) else np.zeros((0, 2))
                 snapshot['viz_epoch'] = epoch
 
                 if volume2xyz is not None:
@@ -1959,7 +1973,7 @@ def train_model(param_dict: dict, training_dict: dict, live_box: dict = None, st
     t0 = time.time()
     post_epoch_fn = _make_post_epoch_fn(
         live_box, viz_ds, param_dict, t0,
-        training_dict['sample_viz_every_epochs'],
+        training_dict['sample_viz_every_epochs'], my_loss_func,
     )
     fit_results = trainer.fit(
         train_dl, validate_dl, num_epochs=num_epochs, checkpoints=checkpoints,

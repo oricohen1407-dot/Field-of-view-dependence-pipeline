@@ -402,10 +402,20 @@ def _build_train_live_figure(live_box: dict):
     pred_proj = live_box.get('pred_proj')
     target_proj = live_box.get('target_proj')
     if pred_proj is not None and target_proj is not None:
-        ax_pred.imshow(pred_proj, cmap="gray")
-        ax_tgt.imshow(target_proj, cmap="gray")
-    ax_pred.set_title(f"predicted (max-z proj, epoch {live_box.get('viz_epoch', '?')})", fontsize=9)
-    ax_tgt.set_title("ground truth (max-z proj)", fontsize=9)
+        # shared scale so a weak, diffuse prediction isn't stretched to look as bright as the target
+        vmax = max(float(pred_proj.max()), float(target_proj.max())) or 1.0
+        gt_xy = live_box.get('gt_xy_proj')
+        for ax, img in ((ax_pred, pred_proj), (ax_tgt, target_proj)):
+            ax.imshow(img, cmap="gray", vmin=0.0, vmax=vmax)
+            if gt_xy is not None and len(gt_xy):
+                ax.scatter(gt_xy[:, 0], gt_xy[:, 1], s=40, facecolors="none", edgecolors="red",
+                           linewidths=0.8, label="GT emitter")
+            ax.set_xlim(-0.5, img.shape[1] - 0.5)
+            ax.set_ylim(img.shape[0] - 0.5, -0.5)
+        if gt_xy is not None and len(gt_xy):
+            ax_tgt.legend(fontsize=7, loc="upper right")
+    ax_pred.set_title(f"predicted * loss Gaussian (max-z, epoch {live_box.get('viz_epoch', '?')})", fontsize=9)
+    ax_tgt.set_title("ground truth * loss Gaussian (max-z)", fontsize=9)
     ax_pred.set_xticks([]); ax_pred.set_yticks([])
     ax_tgt.set_xticks([]); ax_tgt.set_yticks([])
 
