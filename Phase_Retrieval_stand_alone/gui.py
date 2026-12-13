@@ -50,6 +50,8 @@ RESULTS_DIR = PROJECT_DIR / "phase_retrieval_outputs"
 # against that then 404s. Fix: copy the uploaded files into one real, stable folder here instead
 # of trying to reuse Gradio's own scattered temp layout as project_dir.
 CALIBRATION_FOLDER_IMPORTS_DIR = PROJECT_DIR / "calibration_folder_imports"
+# uploads are copied here so the path saved in config.json outlives Gradio's temp copy
+STARTING_MASKS_DIR = PROJECT_DIR / "starting_masks"
 
 MICROSCOPE_FIELDS = ["M", "NA", "n_immersion", "f_4f", "ps_camera", "ps_BFP", "n_sample", "bitdepth"]
 
@@ -63,6 +65,21 @@ def _make_emitters_out_dir(raw_stem: str) -> str:
     suffix = uuid.uuid4().hex[:8]  # strftime alone is only 1-second resolution; two scans of
     # the same raw file within the same second would otherwise collide into one folder.
     return str(CALIBRATION_EMITTERS_DIR / f"{raw_stem}_{timestamp}_{suffix}_emitters")
+
+
+def _servable_path(path):
+    """path if it is an existing file Gradio may serve (inside the project), else None."""
+    if not path:
+        return None
+    p = Path(path).resolve()
+    return str(p) if p.is_file() and PROJECT_DIR in p.parents else None
+
+
+def _import_starting_mask(tmp_path: str) -> str:
+    STARTING_MASKS_DIR.mkdir(exist_ok=True)
+    dest = STARTING_MASKS_DIR / Path(tmp_path).name
+    shutil.copyfile(tmp_path, dest)
+    return str(dest)
 
 
 def _import_calib_folder(tif_paths: list) -> str:
@@ -114,6 +131,66 @@ CRITICAL_CSS = """
 }
 .restart-btn:hover {
     background: #3a3a3a !important;
+}
+.calib-instructions {
+    border-left: 5px solid #2a7ae2;
+    background: rgba(42, 122, 226, 0.08);
+    border-radius: 6px;
+    padding: 10px 14px !important;
+}
+.calib-instructions p {
+    font-size: 1.25rem !important;
+    line-height: 1.5 !important;
+    font-weight: 500;
+}
+.calib-instructions.calib-instructions-long p {
+    font-size: 1rem !important;
+}
+#calib-tabs [role="tablist"] {
+    display: flex !important;
+    width: 100%;
+}
+#calib-tabs button[role="tab"] {
+    flex: 1 1 0;
+    justify-content: center;
+    font-size: 1.1rem;
+    font-weight: 600;
+}
+.calib-title h2 {
+    text-align: center;
+}
+#calib_raw_upload .wrap {
+    display: flex !important;
+    flex-direction: row !important;
+    align-items: center;
+    gap: 6px;
+}
+#calib_raw_upload .icon-wrap {
+    width: 1.2em !important;
+    height: 1.2em !important;
+    margin: 0 !important;
+}
+#calib_raw_upload .or {
+    margin: 0 !important;
+}
+/* styled on an inner element so Gradio's own show/hide of the wrapper still applies */
+#calib-mode-modal {
+    position: fixed !important;
+    inset: 0;
+    z-index: 1000;
+    background: rgba(0, 0, 0, 0.5) !important;
+    display: flex !important;
+    align-items: center;
+    justify-content: center;
+}
+#calib-mode-modal > .calib-modal-card {
+    max-width: 560px;
+    width: 90%;
+    flex-grow: 0 !important;
+    background: var(--background-fill-primary);
+    border-radius: 12px;
+    padding: 24px !important;
+    box-shadow: 0 10px 40px rgba(0, 0, 0, 0.35);
 }
 """
 
@@ -782,7 +859,7 @@ def fields_to_config(
     M, NA, n_immersion, lamda, n_sample,
     f_4f, ps_camera, ps_BFP,
     # UserConfig geometry / data (8)
-    nfp_range_um, zrange,
+    nfp_range_um,
     project_dir,
     zstack_file,
     central_bead_json, offaxis_files_text, offaxis_coords_json,
@@ -834,7 +911,7 @@ def fields_to_config(
             M=float(M), NA=float(NA), n_immersion=float(n_immersion),
             lamda=float(lamda), n_sample=float(n_sample),
             f_4f=float(f_4f), ps_camera=float(ps_camera), ps_BFP=float(ps_BFP),
-            nfp_range_um=float(nfp_range_um), zrange=str(zrange),
+            nfp_range_um=float(nfp_range_um), zrange=f"{float(td_zmin)}, {float(td_zmax)}",
             project_dir=str(project_dir).strip(),
             zstack_file=str(zstack_file).strip(),
             central_bead_coordinates_pixel=json.loads(str(central_bead_json)),
@@ -961,97 +1038,88 @@ def build_demo() -> gr.Blocks:
 
         with gr.Tabs():
             with gr.Tab("Configure"):
-                # ── Load / Save ──────────────────────────────────────────────────────
-                with gr.Row(equal_height=True):
-                    load_file = gr.File(
-                        label="Load Config from JSON",
-                        file_types=[".json"],
-                        type="filepath",
-                    )
-                    with gr.Column():
-                        save_btn = gr.Button("Save Config to Disk")
-                        save_status = gr.Textbox(
-                            show_label=False, interactive=False,
-                            placeholder="Save status appears here",
-                        )
-
-                # ── Critical config ──────────────────────────────────────────────────
-                with gr.Group(elem_classes=["critical-config"]):
-                    gr.Markdown("## ⚠️ Critical — configure before running")
-                    gr.Markdown("These vary per experiment — double-check before every run.")
-
-                    calib_mode = gr.Radio(
-                        ["Calibration folder", "Calibration setup"],
-                        value="Calibration folder", label="Calibration data source",
-                    )
-
-                    with gr.Group(visible=True) as calib_folder_group:
-                        gr.Markdown(
-                            "**Calibration folder** — browse to auto-fill the files below, "
-                            "pick the on-axis file, then add coordinates."
-                        )
-                        with gr.Row(equal_height=True):
-                            folder_upload = gr.File(
-                                label="Browse for calibration data folder",
-                                file_count="directory",
+                with gr.Column(visible=True) as calib_modal:
+                    with gr.Column(elem_id="calib-mode-modal"):
+                        with gr.Column(elem_classes=["calib-modal-card"]):
+                            gr.Markdown(
+                                "### Do you already have calibration data to load from a folder?\n"
+                                "**Yes:** load a folder that already holds the calibration data.  \n"
+                                "**No:** run calibration setup and crop the emitters yourself from a raw bead .tif z-stack."
                             )
-                            with gr.Column():
-                                onaxis_picker = gr.Dropdown(
-                                    label="Which file is the on-axis (central) bead?", choices=[],
+                            with gr.Row():
+                                modal_yes_btn = gr.Button("Yes, load a calibration folder")
+                                modal_no_btn = gr.Button("No, calibration setup", variant="primary")
+
+                # ── Calibration data ─────────────────────────────────────────────────
+                with gr.Group():
+                    gr.Markdown("## Calibration data", elem_classes=["calib-title"])
+                    with gr.Tabs(selected="calib_setup", elem_id="calib-tabs") as calib_tabs:
+                        with gr.Tab("Calibration setup", id="calib_setup"):
+                            gr.Markdown(
+                                "**Calibration setup** — browse a raw .tif, click an emitter to crop "
+                                "it, Confirm or Clear. First pick is on-axis. Set min/max below to "
+                                "trim the Z-range used for every emitter's crop.",
+                                elem_classes=["calib-instructions", "calib-instructions-long"],
+                            )
+                            raw_stack_state = gr.State(None)
+                            pending_crop_state = gr.State(None)
+                            emitters_state = gr.State([])
+                            with gr.Row(equal_height=True):
+                                raw_file_upload = gr.File(
+                                    label="Browse for raw calibration .tif", file_count="single",
+                                    height=90, elem_id="calib_raw_upload",
                                 )
-                                move_onaxis_btn = gr.Button("Move to Central Bead field")
-                        scan_status = gr.Textbox(
-                            show_label=False, interactive=False,
-                            placeholder="Folder scan status appears here",
-                        )
-
-                    with gr.Group(visible=False) as calib_setup_group:
-                        gr.Markdown(
-                            "**Calibration setup** — browse a raw .tif, click an emitter to crop "
-                            "it, Confirm or Clear. First pick is on-axis. Set min/max below to "
-                            "trim the Z-range used for every emitter's crop."
-                        )
-                        raw_stack_state = gr.State(None)
-                        pending_crop_state = gr.State(None)
-                        emitters_state = gr.State([])
-                        with gr.Row(equal_height=True):
-                            raw_file_upload = gr.File(
-                                label="Browse for raw calibration .tif", file_count="single",
+                                crop_size_input = gr.Number(
+                                    label="Crop size (px)", value=70, precision=0, elem_id="calib_crop_size",
+                                )
+                            z_slider = gr.Slider(label="Z-slice (browse)", minimum=0, maximum=1, step=1, value=0)
+                            with gr.Row(equal_height=True):
+                                set_min_btn = gr.Button("Set min z-slice")
+                                z_min_display = gr.Number(label="Min z-slice", value=0, precision=0, interactive=False)
+                                set_max_btn = gr.Button("Set max z-slice")
+                                z_max_display = gr.Number(label="Max z-slice", value=1, precision=0, interactive=False)
+                            z_range_display = gr.Markdown("")
+                            raw_image = gr.Image(
+                                label="Raw calibration data — click an emitter", interactive=False,
+                                elem_id="calib_raw_image",
                             )
-                            crop_size_input = gr.Number(
-                                label="Crop size (px)", value=70, precision=0, elem_id="calib_crop_size",
+                            setup_instruction = gr.Markdown("Browse a raw .tif file to begin.")
+                            cropped_image = gr.Image(
+                                label="Cropped preview (Z-slices left→right) — Confirm or Clear",
+                                interactive=False,
                             )
-                        z_slider = gr.Slider(label="Z-slice (browse)", minimum=0, maximum=1, step=1, value=0)
-                        with gr.Row(equal_height=True):
-                            set_min_btn = gr.Button("Set min z-slice")
-                            z_min_display = gr.Number(label="Min z-slice", value=0, precision=0, interactive=False)
-                            set_max_btn = gr.Button("Set max z-slice")
-                            z_max_display = gr.Number(label="Max z-slice", value=1, precision=0, interactive=False)
-                        z_range_display = gr.Markdown("")
-                        raw_image = gr.Image(
-                            label="Raw calibration data — click an emitter", interactive=False,
-                            elem_id="calib_raw_image",
-                        )
-                        setup_instruction = gr.Markdown("Browse a raw .tif file to begin.")
-                        cropped_image = gr.Image(
-                            label="Cropped preview (Z-slices left→right) — Confirm or Clear",
-                            interactive=False,
-                        )
-                        with gr.Row(equal_height=True):
-                            confirm_btn = gr.Button("Confirm", elem_classes=["confirm-btn"])
-                            clear_btn = gr.Button("Clear / Retry", elem_classes=["clear-btn"])
-                            restart_btn = gr.Button("Restart All", elem_classes=["restart-btn"])
-                        setup_status = gr.Textbox(
-                            show_label=False, interactive=False,
-                            placeholder="Emitter setup status appears here",
-                        )
+                            with gr.Row(equal_height=True):
+                                confirm_btn = gr.Button("Confirm", elem_classes=["confirm-btn"])
+                                clear_btn = gr.Button("Clear / Retry", elem_classes=["clear-btn"])
+                                restart_btn = gr.Button("Restart All", elem_classes=["restart-btn"])
+                            setup_status = gr.Textbox(
+                                show_label=False, interactive=False,
+                                placeholder="Emitter setup status appears here",
+                            )
 
-                    with gr.Row(equal_height=True):
-                        u_nfp_range = gr.Number(label="NFP z-range (µm)", value=defaults[8])
-                        u_lamda    = gr.Number(label="λ emission (µm)",   value=defaults[3])
-                    with gr.Row(equal_height=True):
-                        a_d_min    = gr.Number(label="d_min (µm)", value=defaults[30])
-                        a_d_max    = gr.Number(label="d_max (µm)", value=defaults[31])
+                        with gr.Tab("Calibration folder", id="calib_folder"):
+                            gr.Markdown(
+                                "**Calibration folder** — browse to auto-fill the files below, "
+                                "pick the on-axis file, then add coordinates.",
+                                elem_classes=["calib-instructions"],
+                            )
+                            with gr.Row(equal_height=True):
+                                folder_upload = gr.File(
+                                    label="Browse for calibration data folder",
+                                    file_count="directory",
+                                )
+                                with gr.Column():
+                                    onaxis_picker = gr.Dropdown(
+                                        label="Which file is the on-axis (central) bead?", choices=[],
+                                    )
+                                    move_onaxis_btn = gr.Button("Move to Central Bead field")
+                            scan_status = gr.Textbox(
+                                show_label=False, interactive=False,
+                                placeholder="Folder scan status appears here",
+                            )
+
+                with gr.Accordion("Calibration files (auto-filled)", open=False):
+                    u_calib_root_dir = gr.Textbox(label="Calibration root dir", value=defaults[10])
                     u_zstack      = gr.Textbox(label="Central bead file (filename only)", value=defaults[11])
                     u_central     = gr.Textbox(label="Central bead coords [row, col] (JSON)", value=defaults[12])
                     u_offax_files = gr.Textbox(
@@ -1060,6 +1128,17 @@ def build_demo() -> gr.Blocks:
                     u_offax_coord = gr.Textbox(
                         label="Off-axis coords [[row, col], ...] (JSON)", value=defaults[14], lines=3,
                     )
+
+                # ── Critical config ──────────────────────────────────────────────────
+                with gr.Group(elem_classes=["critical-config"]):
+                    gr.Markdown("## ⚠️ Critical — configure before running")
+                    gr.Markdown("These vary per experiment — double-check before every run.")
+                    with gr.Row(equal_height=True):
+                        u_nfp_range = gr.Number(label="NFP z-range (µm)", value=defaults[8])
+                        u_lamda    = gr.Number(label="λ emission (µm)",   value=defaults[3])
+                    with gr.Row(equal_height=True):
+                        a_d_min    = gr.Number(label="d_min (µm)", value=defaults[30])
+                        a_d_max    = gr.Number(label="d_max (µm)", value=defaults[31])
 
                 # ── Microscope setup (named presets) ────────────────────────────────
                 with gr.Group():
@@ -1090,14 +1169,11 @@ def build_demo() -> gr.Blocks:
                 # ── Other settings ───────────────────────────────────────────────────
                 with gr.Group():
                     gr.Markdown("### Other settings")
-                    u_zrange   = gr.Textbox(label='zrange ("min, max" µm, display only)', value=defaults[9])
-                    u_calib_root_dir = gr.Textbox(
-                        label="Calibration root dir",
-                        value=defaults[10],
-                    )
-                    u_ext_mask = gr.Textbox(
-                        label="Starting-guess mask for phase retrieval (.npy/.mat path, optional)",
-                        value=defaults[15],
+                    u_ext_mask = gr.State(defaults[15])
+                    ext_mask_file = gr.File(
+                        label="Starting-guess mask for phase retrieval (.npy/.mat, optional)",
+                        file_types=[".npy", ".mat"], type="filepath", height=110,
+                        value=_servable_path(defaults[15]),
                     )
 
                 # ── Advanced Config ──────────────────────────────────────────────────
@@ -1142,7 +1218,7 @@ def build_demo() -> gr.Blocks:
                         a_bg       = gr.Textbox(label="BG (empty=None)",       value=defaults[36])
                     a_noisy        = gr.Checkbox(label="Non-uniform noise",    value=defaults[37])
 
-                    gr.Markdown("**Runtime / debug**")
+                with gr.Accordion("Debug", open=False):
                     a_save_dir = gr.Textbox(label="mask_fit_save_dir (empty=auto)",  value=defaults[38])
                     with gr.Row(equal_height=True):
                         a_dbg_ev   = gr.Number(label="Debug every N epochs",            value=defaults[40], precision=0)
@@ -1402,7 +1478,7 @@ def build_demo() -> gr.Blocks:
         all_fields = [
             m_M, m_NA, m_n_imm, u_lamda, m_n_sample,
             m_f4f, m_ps_cam, m_ps_BFP,
-            u_nfp_range, u_zrange,
+            u_nfp_range,
             u_calib_root_dir,
             u_zstack, u_central, u_offax_files, u_offax_coord, u_ext_mask,
             a_epochs, a_lr, a_loss, a_r_bead,
@@ -1458,20 +1534,6 @@ def build_demo() -> gr.Blocks:
 
         # ── Handlers ─────────────────────────────────────────────────────────
 
-        def load_handler(filepath):
-            if not filepath:
-                return [gr.update()] * len(all_fields)
-            cfg = Config.load(filepath)
-            return config_to_fields(cfg)
-
-        def save_handler(*vals):
-            try:
-                cfg = fields_to_config(*vals)
-                cfg.save(DEFAULT_SAVE_PATH)
-                return f"Saved to {DEFAULT_SAVE_PATH}"
-            except Exception as exc:
-                return f"[ERROR] {exc}"
-
         def scan_folder_handler(file_paths):
             if not file_paths:
                 return gr.skip(), gr.skip(), gr.skip(), gr.skip(), "No folder selected."
@@ -1497,7 +1559,7 @@ def build_demo() -> gr.Blocks:
                 # parsed, rather than silently leaving mismatched old data in place.
                 coord_update = "[]"
                 bad = [n for n, p in zip(names, parsed) if p is None]
-                warn = f" WARNING: could not parse coordinates from: {', '.join(bad)} -- fix these filenames or set coordinates manually."
+                warn = f" WARNING: could not parse coordinates from: {', '.join(bad)} -- fix these filenames or set coordinates manually under 'Calibration files (auto-filled)'."
             return (
                 folder, "\n".join(names),
                 gr.update(choices=names, value=None),
@@ -1870,6 +1932,11 @@ def build_demo() -> gr.Blocks:
                 yield (f"[CONFIG ERROR] {exc}", gr.skip(),
                        gr.update(interactive=True), gr.update(interactive=False), *no_results_change)
                 return
+            # persist so the next server start reloads these values
+            try:
+                cfg.save(DEFAULT_SAVE_PATH)
+            except Exception as exc:
+                print(f"[WARN] could not save config to {DEFAULT_SAVE_PATH}: {exc}")
 
             q: queue.SimpleQueue = queue.SimpleQueue()
             old_stdout = sys.stdout
@@ -2474,8 +2541,6 @@ def build_demo() -> gr.Blocks:
                 gr.Info("Stop requested — finishing the current frame and flushing buffered detections.", duration=6)
             return gr.update(value="⏳ Stopping…", interactive=False)
 
-        load_file.change(fn=load_handler, inputs=load_file, outputs=all_fields)
-        save_btn.click(fn=save_handler, inputs=all_fields, outputs=save_status)
         folder_upload.upload(
             fn=scan_folder_handler, inputs=[folder_upload],
             outputs=[u_calib_root_dir, u_offax_files, onaxis_picker, u_offax_coord, scan_status],
@@ -2484,12 +2549,15 @@ def build_demo() -> gr.Blocks:
             fn=move_onaxis_handler, inputs=[onaxis_picker, u_offax_files, u_offax_coord],
             outputs=[u_zstack, u_offax_files, onaxis_picker, u_central, u_offax_coord, scan_status],
         )
-        calib_mode.change(
-            fn=lambda mode: (
-                gr.update(visible=mode == "Calibration folder"),
-                gr.update(visible=mode == "Calibration setup"),
-            ),
-            inputs=calib_mode, outputs=[calib_folder_group, calib_setup_group],
+        ext_mask_file.upload(fn=_import_starting_mask, inputs=ext_mask_file, outputs=u_ext_mask)
+        ext_mask_file.clear(fn=lambda: "", outputs=u_ext_mask)
+        modal_yes_btn.click(
+            fn=lambda: (gr.update(visible=False), gr.Tabs(selected="calib_folder")),
+            outputs=[calib_modal, calib_tabs],
+        )
+        modal_no_btn.click(
+            fn=lambda: (gr.update(visible=False), gr.Tabs(selected="calib_setup")),
+            outputs=[calib_modal, calib_tabs],
         )
         raw_file_upload.upload(
             fn=on_raw_file_uploaded, inputs=[raw_file_upload],

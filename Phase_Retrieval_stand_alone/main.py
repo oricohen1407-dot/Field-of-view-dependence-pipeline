@@ -4,6 +4,7 @@
 
 import argparse
 import os
+import warnings
 from pathlib import Path
 from config.config import Config, UserConfig
 from config.emitter_centers import (
@@ -16,6 +17,9 @@ from gui import build_demo
 # TODO (RK): Delete and remove import if unnecessary
 # Avoid GUI backends on a headless server
 os.environ.setdefault("MPLBACKEND", "Agg")
+
+# Gradio still uses a Starlette constant that newer Starlette renamed; warns on every GUI event
+warnings.filterwarnings("ignore", message=".*HTTP_422_UNPROCESSABLE_ENTITY.*")
 
 PROJECT_DIR = Path(__file__).resolve().parent
 
