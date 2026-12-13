@@ -56,6 +56,11 @@ STARTING_MASKS_DIR = PROJECT_DIR / "starting_masks"
 MICROSCOPE_FIELDS = ["M", "NA", "n_immersion", "f_4f", "ps_camera", "ps_BFP", "n_sample", "bitdepth"]
 
 
+def _short_stem(stem: str, head: int = 14, tail: int = 13) -> str:
+    """Start and end of a long raw-file name, e.g. 'behind_obj_exc~step0.2um_027'."""
+    return stem if len(stem) <= head + tail + 1 else f"{stem[:head]}~{stem[-tail:]}"
+
+
 def _make_emitters_out_dir(raw_stem: str) -> str:
     """A fresh, uniquely-timestamped Calibration Setup output folder — one per upload/Restart
     All, never reused — so separate picking sessions on the same raw file (or a restart within
@@ -64,7 +69,8 @@ def _make_emitters_out_dir(raw_stem: str) -> str:
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     suffix = uuid.uuid4().hex[:8]  # strftime alone is only 1-second resolution; two scans of
     # the same raw file within the same second would otherwise collide into one folder.
-    return str(CALIBRATION_EMITTERS_DIR / f"{raw_stem}_{timestamp}_{suffix}_emitters")
+    # kept short: browsers upload files under paths over 260 chars as empty
+    return str(CALIBRATION_EMITTERS_DIR / f"{_short_stem(raw_stem)}_{timestamp}_{suffix[:4]}")
 
 
 def _servable_path(path):
@@ -173,6 +179,22 @@ CRITICAL_CSS = """
 #calib_raw_upload .or {
     margin: 0 !important;
 }
+.pr-progress {
+    height: 4px;
+    border-radius: 2px;
+    overflow: hidden;
+    background: var(--border-color-primary);
+}
+.pr-progress-fill {
+    height: 100%;
+    background: var(--color-accent);
+    transition: width 0.2s linear;
+}
+.pr-progress-caption {
+    font-size: 11px;
+    text-align: right;
+    color: var(--body-text-color-subdued);
+}
 /* styled on an inner element so Gradio's own show/hide of the wrapper still applies */
 #calib-mode-modal {
     position: fixed !important;
@@ -217,7 +239,14 @@ SETUP_CROP_CURSOR_JS = """
         if (checked && colorMap[checked.value]) return colorMap[checked.value];
         return fallback;
     }
-    function setupCropCursor(imageId, widthId, heightId, colorOrFn) {
+    function calibPickLabel() {
+        const el = document.getElementById('calib_setup_instruction');
+        const text = el ? el.innerText : '';
+        const off = text.match(/off-axis emitter #([0-9]+)/i);
+        if (off) return 'Off-Axis #' + off[1];
+        return /on-axis/i.test(text) ? 'On-Axis' : '';
+    }
+    function setupCropCursor(imageId, widthId, heightId, colorOrFn, labelFn) {
         const overlay = document.createElement('div');
         overlay.style.position = 'fixed';
         overlay.style.pointerEvents = 'none';
@@ -227,8 +256,16 @@ SETUP_CROP_CURSOR_JS = """
         overlay.style.borderWidth = '2px';
         overlay.style.borderStyle = 'solid';
         document.body.appendChild(overlay);
+        const label = document.createElement('div');
+        Object.assign(label.style, {
+            position: 'fixed', pointerEvents: 'none', display: 'none', zIndex: '9999',
+            font: 'bold 12px sans-serif', whiteSpace: 'nowrap', padding: '1px 5px',
+            borderRadius: '3px', background: 'rgba(0, 0, 0, 0.65)', transform: 'translateX(-50%)',
+        });
+        document.body.appendChild(label);
 
         document.addEventListener('mousemove', (e) => {
+            label.style.display = 'none';
             const container = document.getElementById(imageId);
             const img = container ? container.querySelector('img') : null;
             if (!img) { overlay.style.display = 'none'; return; }
@@ -256,10 +293,21 @@ SETUP_CROP_CURSOR_JS = """
             overlay.style.left = (e.clientX - wCss / 2) + 'px';
             overlay.style.top = (e.clientY - hCss / 2) + 'px';
             overlay.style.display = 'block';
+
+            const text = labelFn ? labelFn() : '';
+            if (text) {
+                label.textContent = text;
+                label.style.color = color;
+                label.style.left = e.clientX + 'px';
+                label.style.display = 'block';
+                const above = e.clientY - hCss / 2 - label.offsetHeight - 2;
+                // flip below the square when there's no room above it inside the image
+                label.style.top = (above >= rect.top ? above : e.clientY + hCss / 2 + 2) + 'px';
+            }
         });
     }
 
-    setupCropCursor('calib_raw_image', 'calib_crop_size', 'calib_crop_size', '#ff2828');
+    setupCropCursor('calib_raw_image', 'calib_crop_size', 'calib_crop_size', '#ff2828', calibPickLabel);
     setupCropCursor('td_frame_image', 'td_mark_size', 'td_mark_size', () => readRadioColor(
         'td_mark_mode',
         {'No-emitter region (baseline)': '#ff2828', 'Bright emitter (peak signal)': '#00dcff'},
@@ -317,6 +365,32 @@ class _StreamToQueue(io.TextIOBase):
         pass
 
 
+def _fourier_upsample(img: np.ndarray, factor: int) -> np.ndarray:
+    """Band-limited upsampling: the spectrum's positive/negative-frequency blocks are copied
+    into the corners of a zero-filled, factor-times larger spectrum (sample k lands on k*factor)."""
+    H, W = img.shape
+    spec = np.fft.fft2(img)
+    big = np.zeros((factor * H, factor * W), dtype=complex)
+    hp, wp = (H + 1) // 2, (W + 1) // 2  # non-negative frequencies
+    hn, wn = H - hp, W - wp              # negative frequencies
+    big[:hp, :wp] = spec[:hp, :wp]
+    big[:hp, big.shape[1] - wn:] = spec[:hp, wp:]
+    big[big.shape[0] - hn:, :wp] = spec[hp:, :wp]
+    big[big.shape[0] - hn:, big.shape[1] - wn:] = spec[hp:, wp:]
+    return np.fft.ifft2(big) * factor ** 2
+
+
+def _smooth_phase_for_display(phase: np.ndarray, factor: int = 4) -> np.ndarray:
+    """Display-only: zero-pad the spectrum of exp(i*phase) to upsample it smoothly (interpolating
+    the complex field avoids artifacts at the +-pi wraps). Outside the aperture, where the
+    field and so the phase are exactly 0, stays 0 as before."""
+    support = (phase != 0).astype(np.float64)
+    field = _fourier_upsample(support * np.exp(1j * phase), factor)
+    smooth = np.angle(field)
+    smooth[_fourier_upsample(support, factor).real < 0.5] = 0.0
+    return smooth
+
+
 def _build_live_figure(live_box: dict):
     """Build the training-progress panel from the latest app_utils._update_live_panel snapshot:
     mask-plane phase (bead-shifted) + effective BFP phase, stacked on the left, next to a rotating
@@ -354,14 +428,14 @@ def _build_live_figure(live_box: dict):
     top_gs = subfig_top.add_gridspec(2, 2 + n_slices, width_ratios=[1.3, 0.08] + [1] * n_slices)
 
     ax_mask_phase = subfig_top.add_subplot(top_gs[0, 0])
-    im_mask_phase = ax_mask_phase.imshow(mask_phase, cmap="twilight")
+    im_mask_phase = ax_mask_phase.imshow(_smooth_phase_for_display(mask_phase), cmap="twilight")
     dx_px, dy_px = mask_shift_px
     ax_mask_phase.set_title(f"mask-plane phase\n(bead-shifted, Δ=({dx_px},{dy_px})px)", fontsize=9)
     ax_mask_phase.axis("off")
     subfig_top.colorbar(im_mask_phase, ax=ax_mask_phase, fraction=0.046, pad=0.04)
 
     ax_phase = subfig_top.add_subplot(top_gs[1, 0])
-    im_phase = ax_phase.imshow(phase, cmap="twilight")
+    im_phase = ax_phase.imshow(_smooth_phase_for_display(phase), cmap="twilight")
     ax_phase.set_title("effective BFP phase", fontsize=9)
     ax_phase.axis("off")
     subfig_top.colorbar(im_phase, ax=ax_phase, fraction=0.046, pad=0.04)
@@ -411,8 +485,28 @@ def _build_live_figure(live_box: dict):
     ax_g.set_title(f"g_sigma={meta.get('g_sigma', float('nan')):.3f}", fontsize=9)
     ax_g.set_xlabel("epoch")
 
-    fig.suptitle(f"epoch {meta.get('step', '?')}")
+    step, total = meta.get('step', '?'), meta.get('total_epochs')
+    last = f"/{total - 1}" if total else ""
+    if meta.get('phase') == "warmup":
+        fig.suptitle(f"WARM-UP epoch {step}{last} — on-axis bead only")
+    else:
+        fig.suptitle(f"epoch {step}{last} — all beads, rotating")
     return fig
+
+
+def _live_progress_html(live_box: dict) -> str:
+    """Thin bar filling toward the next live-snapshot epoch; empty until warm-up is over."""
+    prog = live_box.get('main_progress')
+    if prog is None:
+        return ""
+    epoch, every, total = prog
+    if epoch >= total - 1:
+        return ""
+    prev = (epoch // every) * every
+    nxt = min(prev + every, total - 1)  # the last epoch always gets a snapshot
+    pct = 100.0 * (epoch - prev) / max(nxt - prev, 1)
+    return (f'<div class="pr-progress"><div class="pr-progress-fill" style="width:{pct:.1f}%"></div></div>'
+            f'<div class="pr-progress-caption">next snapshot at epoch {nxt}</div>')
 
 
 def _fmt_hms(seconds: float) -> str:
@@ -1079,11 +1173,13 @@ def build_demo() -> gr.Blocks:
                                 set_max_btn = gr.Button("Set max z-slice")
                                 z_max_display = gr.Number(label="Max z-slice", value=1, precision=0, interactive=False)
                             z_range_display = gr.Markdown("")
+                            setup_instruction = gr.Markdown(
+                                "Browse a raw .tif file to begin.", elem_id="calib_setup_instruction",
+                            )
                             raw_image = gr.Image(
                                 label="Raw calibration data — click an emitter", interactive=False,
                                 elem_id="calib_raw_image",
                             )
-                            setup_instruction = gr.Markdown("Browse a raw .tif file to begin.")
                             cropped_image = gr.Image(
                                 label="Cropped preview (Z-slices left→right) — Confirm or Clear",
                                 interactive=False,
@@ -1166,12 +1262,12 @@ def build_demo() -> gr.Blocks:
                         m_save_btn = gr.Button("Save as Microscope")
                     m_status = gr.Textbox(show_label=False, interactive=False, placeholder="Microscope save status appears here")
 
-                # ── Other settings ───────────────────────────────────────────────────
+                # ── Starting-guess mask ──────────────────────────────────────────────
                 with gr.Group():
-                    gr.Markdown("### Other settings")
+                    gr.Markdown("### Starting-guess mask for phase retrieval (optional)")
                     u_ext_mask = gr.State(defaults[15])
                     ext_mask_file = gr.File(
-                        label="Starting-guess mask for phase retrieval (.npy/.mat, optional)",
+                        label="Browse for a .npy / .mat mask",
                         file_types=[".npy", ".mat"], type="filepath", height=110,
                         value=_servable_path(defaults[15]),
                     )
@@ -1230,6 +1326,7 @@ def build_demo() -> gr.Blocks:
                     run_btn = gr.Button("Run Characterize PSF", variant="primary")
                     stop_btn = gr.Button("Stop", variant="stop", interactive=False)
                 gr.Markdown("**Latest debug snapshot (live)**")
+                live_progress = gr.HTML("")
                 live_plot = gr.Plot(show_label=False)
                 log_out = gr.Textbox(label="Output Log", lines=20, interactive=False)
 
@@ -1540,6 +1637,12 @@ def build_demo() -> gr.Blocks:
             tif_paths = [f for f in file_paths if str(f).lower().endswith((".tif", ".tiff"))]
             if not tif_paths:
                 return gr.skip(), gr.skip(), gr.skip(), gr.skip(), "No .tif files found in the selected folder."
+            empty = [os.path.basename(f) for f in tif_paths if os.path.getsize(f) == 0]
+            if empty:
+                return gr.skip(), gr.skip(), gr.skip(), gr.skip(), (
+                    f"ERROR: {len(empty)} file(s) arrived empty ({', '.join(empty)}). The browser can't read "
+                    "files whose full path is longer than 260 characters -- move or rename the folder to a "
+                    "shorter path and browse again.")
             # Copy into one real folder rather than os.path.commonpath(tif_paths) -- Gradio
             # uploads each file into its OWN per-file temp subdirectory for file_count="directory",
             # so the common path is just their shared temp-root ancestor, not a folder any of the
@@ -1922,7 +2025,7 @@ def build_demo() -> gr.Blocks:
                 # run_btn stuck disabled -- and stop_btn an inert no-op -- until a page reload).
                 yield ("[ERROR] Another run (Phase Retrieval, Generate Training Data, or Train Model) "
                        "is already in progress.",
-                       gr.skip(), gr.skip(), gr.skip(), *no_results_change)
+                       gr.skip(), gr.skip(), gr.skip(), *no_results_change, gr.skip())
                 return
 
             try:
@@ -1930,7 +2033,8 @@ def build_demo() -> gr.Blocks:
             except Exception as exc:
                 _run_state["busy"] = False  # release the claim -- bailing before any worker starts
                 yield (f"[CONFIG ERROR] {exc}", gr.skip(),
-                       gr.update(interactive=True), gr.update(interactive=False), *no_results_change)
+                       gr.update(interactive=True), gr.update(interactive=False), *no_results_change,
+                       gr.skip())
                 return
             # persist so the next server start reloads these values
             try:
@@ -1962,6 +2066,7 @@ def build_demo() -> gr.Blocks:
 
             log = ""
             last_seen_version = 0
+            last_progress_html = ""
             while True:
                 try:
                     chunk = q.get(timeout=0.2)
@@ -1980,7 +2085,14 @@ def build_demo() -> gr.Blocks:
                 # once Stop has been clicked, stop_handler already set the "Stopping…" label —
                 # keep the button disabled (don't touch its value) instead of re-enabling it
                 stop_btn_update = gr.skip() if stop_event.is_set() else gr.update(interactive=True)
-                yield log, plot_update, gr.update(interactive=False), stop_btn_update, *no_results_change
+                progress_html = _live_progress_html(live_box)
+                if progress_html != last_progress_html:
+                    last_progress_html = progress_html
+                    progress_update = progress_html
+                else:
+                    progress_update = gr.skip()
+                yield (log, plot_update, gr.update(interactive=False), stop_btn_update, *no_results_change,
+                       progress_update)
 
             while not q.empty():
                 log += q.get_nowait()
@@ -2029,7 +2141,7 @@ def build_demo() -> gr.Blocks:
                 results_outputs = no_results_change
 
             yield (log, plot_update, gr.update(interactive=True),
-                   gr.update(value="Stop", interactive=False), *results_outputs)
+                   gr.update(value="Stop", interactive=False), *results_outputs, "")
 
         # ── Generate Training Data tab handlers ─────────────────────────────────
 
@@ -2619,7 +2731,8 @@ def build_demo() -> gr.Blocks:
         run_btn.click(
             fn=run_handler, inputs=[raw_stack_state, emitters_state] + all_fields,
             outputs=[log_out, live_plot, run_btn, stop_btn,
-                     results_beads_state, results_dropdown, results_image, results_plot, results_status],
+                     results_beads_state, results_dropdown, results_image, results_plot, results_status,
+                     live_progress],
         )
         stop_btn.click(fn=stop_handler, outputs=stop_btn)
         results_dropdown.change(

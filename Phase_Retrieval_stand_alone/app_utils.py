@@ -304,7 +304,8 @@ def phase_retrieval(param_dict, pr_dict, fig_flag=True):
     live_panel_time_s = 0.0  # cumulative wall-clock time spent inside _refresh_live_panel
 
     def _refresh_live_panel(step, loss_val, d_now, nfp_offset_now, g_sigma_now,
-                             pred_disp, target_disp, local_bead_ids, local_zi):
+                             pred_disp, target_disp, local_bead_ids, local_zi,
+                             phase="main", total_epochs=None):
         """Unconditionally (re)builds the live_box payload from the current state.
         Callers gate on live_box/refresh-cadence; this never appends to history."""
         nonlocal bead_cursor, live_panel_time_s
@@ -348,6 +349,8 @@ def phase_retrieval(param_dict, pr_dict, fig_flag=True):
             'step': step, 'loss': loss_val, 'd': d_now,
             'nfp_offset': nfp_offset_now, 'g_sigma': g_sigma_now,
             'bead_name': bead_names[bead],
+            'phase': phase,
+            'total_epochs': int(pr_dict['epochs']) if total_epochs is None else total_epochs,
         }
         live_box['version'] = live_box.get('version', 0) + 1
         live_panel_time_s += time.perf_counter() - _panel_t0
@@ -358,6 +361,9 @@ def phase_retrieval(param_dict, pr_dict, fig_flag=True):
         d_history.append(d_now)
         nfp_offset_history.append(nfp_offset_now)
         g_sigma_history.append(g_sigma_now)
+        if live_box is not None:
+            # drives the GUI's "next snapshot" bar; set every epoch, unlike the snapshot itself
+            live_box['main_progress'] = (step, live_debug_every_epochs, int(pr_dict['epochs']))
 
         if live_box is None or (step % live_debug_every_epochs) != 0:
             return
@@ -422,6 +428,7 @@ def phase_retrieval(param_dict, pr_dict, fig_flag=True):
                     float(im_model.g_sigma.item()),
                     pred, y_onaxis,
                     bead_ids[onaxis_idx], zi_onaxis,
+                    phase="warmup", total_epochs=mask_warmup_epochs,
                 )
 
         print(f"[PR] mask warmup done ({mask_warmup_epochs} epochs, on-axis only) "
