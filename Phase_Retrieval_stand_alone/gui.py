@@ -29,7 +29,7 @@ from config.emitter_centers import (
     PROJECT_DIR as DATA_ROOT_DIR, ZSTACK_FILES_PATH,
     ZSTACK_FILE, CENTRAL_BEAD_COORDINATES_PIXEL, OFFAXIS_ZSTACK_FILES, OFFAXIS_COORDS_PIXEL,
 )
-from func_utils import characterize_PSF
+from func_utils import characterize_PSF, _load_external_mask
 import app_utils
 
 PROJECT_DIR = Path(__file__).resolve().parent
@@ -1112,6 +1112,17 @@ def _load_pr_results_and_status():
     return results, status
 
 
+def _apply_mask_override(results, status, mask_path):
+    """Swaps in a phase mask loaded from file; the other fitted parameters stay."""
+    if results is None or not mask_path:
+        return results, status
+    try:
+        mask = _load_external_mask(mask_path, results["phase_mask"].shape)
+    except Exception as exc:
+        return results, f"{status} [ERROR] Mask file not used: {exc}"
+    return dict(results, phase_mask=mask), f"{status} Phase mask from file: {Path(mask_path).name}."
+
+
 # ── UI ────────────────────────────────────────────────────────────────────────
 
 def build_demo() -> gr.Blocks:
@@ -1351,18 +1362,24 @@ def build_demo() -> gr.Blocks:
                     interactive=False,
                 )
 
-            with gr.Tab("Generate Training Data"):
+            with gr.Tab("Generate Training Data") as td_tab:
                 gr.Markdown(
                     "### 1. Load fitted PSF parameters from Phase Retrieval\n"
-                    "Run Phase Retrieval first (Configure + Run tabs), then load its results here."
+                    "The latest Phase Retrieval results load automatically when this tab opens."
                 )
                 with gr.Row(equal_height=True):
-                    td_load_pr_btn = gr.Button("Load Phase Retrieval Results")
+                    td_load_pr_btn = gr.Button("Reload Phase Retrieval Results")
                     td_pr_status = gr.Textbox(
                         show_label=False, interactive=False, value=initial_pr_status,
                         placeholder="Click to load the latest fitted d / g_sigma / NFP offset / phase mask.",
                     )
                 td_pr_results_state = gr.State(initial_pr_results)
+                td_mask_override = gr.State("")
+                with gr.Accordion("Use a different phase mask (optional)", open=False):
+                    td_mask_file = gr.File(
+                        label="Browse for a .npy / .mat mask (replaces only the Phase Retrieval mask)",
+                        file_types=[".npy", ".mat"], type="filepath", height=110,
+                    )
 
                 gr.Markdown("### 2. Sample frames from your experimental data and mark two reference regions")
                 gr.Markdown("**Server-side file path — only a small subsample is read.**")
@@ -2145,8 +2162,12 @@ def build_demo() -> gr.Blocks:
 
         # ── Generate Training Data tab handlers ─────────────────────────────────
 
-        def on_td_load_pr():
-            return _load_pr_results_and_status()
+        def on_td_load_pr(mask_path):
+            return _apply_mask_override(*_load_pr_results_and_status(), mask_path)
+
+        def on_td_mask_upload(tmp_path):
+            mask_path = _import_starting_mask(tmp_path)
+            return (mask_path,) + on_td_load_pr(mask_path)
 
         def on_td_exp_file_change(path):
             """Fires as soon as the user enters/edits the experimental-data file path, before
@@ -2745,7 +2766,14 @@ def build_demo() -> gr.Blocks:
             inputs=[emitters_state, results_beads_state, raw_stack_state],
             outputs=[results_dropdown, results_image, results_plot, results_status],
         )
-        td_load_pr_btn.click(fn=on_td_load_pr, outputs=[td_pr_results_state, td_pr_status])
+        td_load_pr_btn.click(fn=on_td_load_pr, inputs=[td_mask_override], outputs=[td_pr_results_state, td_pr_status])
+        td_tab.select(fn=on_td_load_pr, inputs=[td_mask_override], outputs=[td_pr_results_state, td_pr_status])
+        td_mask_file.upload(
+            fn=on_td_mask_upload, inputs=[td_mask_file], outputs=[td_mask_override, td_pr_results_state, td_pr_status],
+        )
+        td_mask_file.clear(
+            fn=lambda: ("",) + on_td_load_pr(""), outputs=[td_mask_override, td_pr_results_state, td_pr_status],
+        )
         td_exp_data_file.change(
             fn=on_td_exp_file_change, inputs=[td_exp_data_file], outputs=[td_sample_status],
         )
