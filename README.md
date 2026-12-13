@@ -17,37 +17,50 @@ experimental blinking data.
 ## Setup & Run the GUI
 
 The actively maintained, GUI-driven version of this pipeline lives in
-**`Phase_Retrieval_stand_alone/`**. One-time setup:
+**`Phase_Retrieval_stand_alone/`**. It runs as a server that you open from a web browser.
 
-```bash
-# Linux / macOS / Git Bash
-./setup/setup.sh
+> **Run the server on the machine that has access to the experiment data** (bead z-stacks,
+> raw blinking movies) and, ideally, the GPU. Every path you enter in the GUI is a path on
+> that server, not on the computer whose browser you are using.
 
-# Windows (cmd / PowerShell)
-.\setup\setup.bat
-```
+**Requirements:** Python 3.10 or newer, with tkinter (included in the Windows installer
+from python.org; on Debian/Ubuntu run `sudo apt install python3-tk python3-venv`).
 
-This creates a virtual environment at `Phase_Retrieval_stand_alone/.venv` and installs
-everything from `Phase_Retrieval_stand_alone/requirements.txt` (PyTorch, Gradio, etc.).
-If your machine is stuck on an old CUDA driver (e.g. CUDA 11.3), use
-`requirements-py310-cu113.txt` instead — see the comment at the top of that file.
+**1. One-time setup:** double-click **`setup_env.pyw`** at the repo root. A window shows
+the installation progress. It creates a virtual environment at
+`Phase_Retrieval_stand_alone/.venv` and installs everything from
+`Phase_Retrieval_stand_alone/requirements.txt` (PyTorch, Gradio, etc.). This can take
+several minutes. If your machine is stuck on an old CUDA driver (e.g. CUDA 11.3), install
+`requirements-py310-cu113.txt` into that environment instead; see the comment at the top
+of that file.
 
-Then launch the GUI:
+**2. Start the server:** double-click **`start_server.pyw`** at the repo root. A pop-up
+asks for the IP address the server listens on (pre-filled with this machine's addresses
+and the last one you used) and a port (default 7860):
 
-```bash
-cd Phase_Retrieval_stand_alone
-.venv\Scripts\activate       # Windows; use "source .venv/bin/activate" on Linux/macOS
-python main.py
-```
+- this machine's network address (e.g. `192.168.1.20`): other computers on the network can
+  open the GUI;
+- `0.0.0.0`: listen on all of this machine's network interfaces;
+- `127.0.0.1`: only a browser on the server itself can open the GUI.
 
-This opens a browser GUI at `http://127.0.0.1:7860` with one tab per pipeline stage:
-Configure/Run (phase retrieval), Generate Training Data, Train Model, and Inference.
-Use `--no-gui` to run PSF characterization headlessly instead
-(edit the `cfg = Config(...)` block in `main.py` first), or `--host`/`--port` to change
-how the GUI is served.
+Press **Start**. A window then shows the server log and the address to open
+(`http://<ip>:<port>`), with an **Open in browser** button. Closing that window stops the
+server. The GUI has one tab per pipeline stage: Configure/Run (phase retrieval), Generate
+Training Data, Train Model, and Inference.
+
+If double-clicking opens the file in an editor instead of running it:
+
+- **Windows:** right-click the file, then *Open with* > *Python*.
+- **Linux:** make it executable once (`chmod +x setup_env.pyw start_server.pyw`), then
+  right-click > *Run as a Program*, or run it from a terminal: `python3 start_server.pyw`.
+
+**Without the launchers** (terminal only, e.g. over SSH): activate
+`Phase_Retrieval_stand_alone/.venv`, then from `Phase_Retrieval_stand_alone/` run
+`python main.py --host <ip> --port <port>`. Use `--no-gui` to run PSF characterization
+headlessly instead (edit the `cfg = Config(...)` block in `main.py` first).
 
 > The sections below describe the repository's original, older `main.py`-driven
-> pipeline at the repo root (edit `main.py` directly, no GUI/`setup/` scripts). It's kept
+> pipeline at the repo root (edit `main.py` directly, no GUI/launchers). It's kept
 > for reference but superseded by the GUI above for everyday use.
 
 ---
@@ -77,7 +90,9 @@ The pipeline:
 
 ```text
 .
-├── setup/                 # setup.sh / setup.bat — one-time env setup for the GUI below
+├── setup_env.pyw          # double-click once: environment setup for the GUI (see above)
+├── start_server.pyw       # double-click: start the GUI server (see above)
+├── setup/                 # shared code of the two launchers
 ├── Phase_Retrieval_stand_alone/   # actively maintained, GUI-driven pipeline (see above)
 ├── Microtubules_dSTORM/   # experiment data for the root pipeline below
 ├── main.py                # root pipeline entry point; edit experiment parameters here

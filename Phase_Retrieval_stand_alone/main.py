@@ -1,5 +1,5 @@
 # main.py
-# GUI entry point (see repo root README.md for setup via setup/setup.sh or setup/setup.bat).
+# GUI entry point; normally started by double-clicking start_server.pyw at the repo root (see README.md).
 # Use --no-gui to run AutoDS3D steps headlessly instead; edit the PARAMS below first.
 
 import argparse

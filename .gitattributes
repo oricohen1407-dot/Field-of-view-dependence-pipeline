@@ -1,0 +1,2 @@
+# Shebang launchers must keep LF endings to run on Linux
+*.pyw text eol=lf

@@ -1,0 +1,164 @@
+"""Shared pieces of the double-click launchers (setup_env.pyw, start_server.pyw). Stdlib only:
+these run on the system Python, before the project's virtual environment exists."""
+import codecs
+import os
+import re
+import signal
+import subprocess
+import sys
+import threading
+import queue
+from pathlib import Path
+
+try:
+    import tkinter as tk
+    from tkinter import messagebox, ttk
+    from tkinter.scrolledtext import ScrolledText
+except ImportError:
+    sys.stderr.write("tkinter is missing. On Debian/Ubuntu: sudo apt install python3-tk\n")
+    sys.exit(1)
+
+REPO_DIR = Path(__file__).resolve().parent.parent
+APP_DIR = REPO_DIR / "Phase_Retrieval_stand_alone"
+VENV_DIR = APP_DIR / ".venv"
+IS_WINDOWS = os.name == "nt"
+
+
+def venv_python() -> Path:
+    return VENV_DIR / ("Scripts/python.exe" if IS_WINDOWS else "bin/python")
+
+
+def console_python() -> str:
+    # pythonw.exe (what double-clicking a .pyw uses on Windows) has no stdout to stream
+    exe = Path(sys.executable)
+    if exe.stem.lower().startswith("pythonw"):
+        candidate = exe.with_name(exe.name.lower().replace("pythonw", "python", 1))
+        if candidate.exists():
+            return str(candidate)
+    return sys.executable
+
+
+def show_error(title: str, message: str):
+    root = tk.Tk()
+    root.withdraw()
+    messagebox.showerror(title, message)
+    root.destroy()
+
+
+class LogWindow:
+    """Runs commands one after another and streams their output into a scrolling text box."""
+    MAX_LINES = 3000
+
+    def __init__(self, root: tk.Tk, title: str):
+        self.root = root
+        root.title(title)
+        root.minsize(700, 400)
+        self.status = tk.StringVar(value="")
+        ttk.Label(root, textvariable=self.status, padding=(10, 8), wraplength=900,
+                  justify="left").pack(fill="x")
+        self.text = ScrolledText(root, height=30, width=110, state="disabled",
+                                 font=("Courier", 9))
+        self.text.pack(fill="both", expand=True, padx=10)
+        self.buttons = ttk.Frame(root, padding=10)
+        self.buttons.pack(fill="x")
+        self.proc = None
+        self.stopped_by_user = False
+        self._queue = queue.Queue()
+        self._overwrite = False
+        self._recent = ""
+        self._watchers = []
+        root.after(100, self._poll)
+
+    def watch(self, pattern: str, callback):
+        """Call callback(match) once, the first time pattern appears in the output."""
+        self._watchers.append([re.compile(pattern), callback])
+
+    def run(self, steps, on_done, cwd=APP_DIR):
+        """steps: list of argv lists; on_done(return_code) runs on the Tk thread afterwards."""
+        threading.Thread(target=self._worker, args=(steps, on_done, cwd), daemon=True).start()
+
+    def stop(self):
+        proc = self.proc
+        if proc is None or proc.poll() is not None:
+            return
+        self.stopped_by_user = True
+        # kill the whole tree: training/inference may have spawned data-loader worker processes
+        if IS_WINDOWS:
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                           capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
+        else:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+
+    def is_running(self) -> bool:
+        return self.proc is not None and self.proc.poll() is None
+
+    def _worker(self, steps, on_done, cwd):
+        env = dict(os.environ, PYTHONUNBUFFERED="1", PYTHONUTF8="1")
+        extra = ({"creationflags": subprocess.CREATE_NO_WINDOW} if IS_WINDOWS
+                 else {"start_new_session": True})
+        rc = 0
+        for cmd in steps:
+            self._queue.put(("text", "> " + " ".join(str(c) for c in cmd) + "\n"))
+            try:
+                self.proc = subprocess.Popen([str(c) for c in cmd], cwd=str(cwd), env=env,
+                                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                             stderr=subprocess.STDOUT, **extra)
+            except OSError as exc:
+                self._queue.put(("text", f"Could not start: {exc}\n"))
+                rc = 1
+                break
+            decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+            while True:
+                chunk = self.proc.stdout.read1(4096)
+                if not chunk:
+                    break
+                self._queue.put(("text", decoder.decode(chunk)))
+            rc = self.proc.wait()
+            if rc != 0:
+                break
+        self._queue.put(("done", (on_done, rc)))
+
+    def _poll(self):
+        try:
+            while True:
+                kind, payload = self._queue.get_nowait()
+                if kind == "text":
+                    self._append(payload)
+                else:
+                    on_done, rc = payload
+                    on_done(rc)
+        except queue.Empty:
+            pass
+        self.root.after(100, self._poll)
+
+    def _append(self, chunk: str):
+        at_bottom = self.text.yview()[1] >= 0.999
+        self.text.configure(state="normal")
+        # a lone \r (progress bars) rewrites the current line instead of adding a new one
+        for part in re.split(r"(\r\n|\n|\r)", chunk):
+            if part in ("\r\n", "\n"):
+                self.text.insert("end", "\n")
+                self._overwrite = False
+            elif part == "\r":
+                self._overwrite = True
+            elif part:
+                if self._overwrite:
+                    self.text.delete("end-1c linestart", "end-1c")
+                    self._overwrite = False
+                self.text.insert("end", part)
+        n_lines = int(self.text.index("end-1c").split(".")[0])
+        if n_lines > self.MAX_LINES:
+            self.text.delete("1.0", f"{n_lines - self.MAX_LINES}.0")
+        self.text.configure(state="disabled")
+        if at_bottom:
+            self.text.see("end")
+
+        self._recent = (self._recent + chunk)[-2000:]
+        for watcher in list(self._watchers):
+            match = watcher[0].search(self._recent)
+            if match:
+                self._watchers.remove(watcher)
+                watcher[1](match)
