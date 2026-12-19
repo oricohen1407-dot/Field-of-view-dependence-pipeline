@@ -112,9 +112,9 @@ def run_server(host, port):
     win = LogWindow(root, "Server - FOV-dependent DeepSTORM3D")
     url = url_for(host, port)
     open_btn = ttk.Button(win.buttons, text="Open in browser", state="disabled",
-                          command=lambda: webbrowser.open(url))
+                          command=lambda: webbrowser.open(url), style=win.BUTTON_STYLE)
     open_btn.pack(side="left")
-    stop_btn = ttk.Button(win.buttons, text="Stop server", command=win.stop)
+    stop_btn = ttk.Button(win.buttons, text="Stop server", command=win.stop, style=win.BUTTON_STYLE)
     stop_btn.pack(side="right")
 
     def on_ready(_match):

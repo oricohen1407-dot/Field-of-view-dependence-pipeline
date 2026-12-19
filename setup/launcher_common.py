@@ -1,6 +1,7 @@
 """Shared pieces of the double-click launchers (setup_env.pyw, start_server.pyw). Stdlib only:
 these run on the system Python, before the project's virtual environment exists."""
 import codecs
+import hashlib
 import os
 import re
 import signal
@@ -22,10 +23,49 @@ REPO_DIR = Path(__file__).resolve().parent.parent
 APP_DIR = REPO_DIR / "Phase_Retrieval_stand_alone"
 VENV_DIR = APP_DIR / ".venv"
 IS_WINDOWS = os.name == "nt"
+# fallback for Windows without long-path support; one per checkout, keyed by its location
+SHORT_VENV_DIR = (Path(os.environ.get("LOCALAPPDATA", Path.home())) / "fovds3d"
+                  / f"venv-{hashlib.sha1(str(REPO_DIR).lower().encode()).hexdigest()[:8]}")
+LONGEST_VENV_FILE = 140  # longest file path inside the installed venv (a PyTorch header)
+WIN_MAX_PATH = 260
+LONG_PATHS_KEY = r"SYSTEM\CurrentControlSet\Control\FileSystem"
+
+
+def python_in(venv: Path) -> Path:
+    return venv / ("Scripts/python.exe" if IS_WINDOWS else "bin/python")
+
+
+def venv_dir() -> Path:
+    """The short-path venv, once setup has created it there, else the in-project one."""
+    return SHORT_VENV_DIR if IS_WINDOWS and python_in(SHORT_VENV_DIR).exists() else VENV_DIR
 
 
 def venv_python() -> Path:
-    return VENV_DIR / ("Scripts/python.exe" if IS_WINDOWS else "bin/python")
+    return python_in(venv_dir())
+
+
+def long_paths_enabled() -> bool:
+    if not IS_WINDOWS:
+        return True
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, LONG_PATHS_KEY) as key:
+            return winreg.QueryValueEx(key, "LongPathsEnabled")[0] == 1
+    except OSError:
+        return False
+
+
+def venv_path_too_long(venv: Path) -> bool:
+    return len(str(venv)) + 1 + LONGEST_VENV_FILE >= WIN_MAX_PATH
+
+
+def enable_long_paths() -> bool:
+    """Sets LongPathsEnabled=1 through a UAC prompt; True if the setting is now on."""
+    args = f"add HKLM\\{LONG_PATHS_KEY} /v LongPathsEnabled /t REG_DWORD /d 1 /f"
+    subprocess.run(["powershell", "-NoProfile", "-Command",
+                    f"Start-Process reg.exe -Verb RunAs -Wait -WindowStyle Hidden -ArgumentList '{args}'"],
+                   capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
+    return long_paths_enabled()
 
 
 def console_python() -> str:
@@ -48,6 +88,7 @@ def show_error(title: str, message: str):
 class LogWindow:
     """Runs commands one after another and streams their output into a scrolling text box."""
     MAX_LINES = 3000
+    BUTTON_STYLE = "Big.TButton"  # for the buttons callers add to self.buttons
 
     def __init__(self, root: tk.Tk, title: str):
         self.root = root
@@ -60,6 +101,7 @@ class LogWindow:
                                  font=("Courier", 9))
         self.text.pack(fill="both", expand=True, padx=10)
         self.buttons = ttk.Frame(root, padding=10)
+        ttk.Style(root).configure(self.BUTTON_STYLE, font=("Segoe UI", 13), padding=(20, 10))
         self.buttons.pack(fill="x")
         self.proc = None
         self.stopped_by_user = False
