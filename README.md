@@ -34,6 +34,18 @@ several minutes. If your machine is stuck on an old CUDA driver (e.g. CUDA 11.3)
 `requirements-py310-cu113.txt` into that environment instead; see the comment at the top
 of that file.
 
+On Windows, if the project sits in a deep folder and long-path support is off, the
+installed files would exceed Windows' 260-character path limit. Setup then asks how to
+continue:
+
+- **Enable Windows' long path support** (needs admin rights): turns on the Windows setting
+  once for the whole machine, then installs into `Phase_Retrieval_stand_alone/.venv` as usual.
+- **Create the environment in a short path** (outside the project): installs into
+  `%LOCALAPPDATA%\fovds3d\venv-<id>` instead. `start_server.pyw` finds it automatically.
+  Deleting the project does not remove it; delete that folder by hand.
+- **Cancel**: changes nothing (moving the project to a shorter folder, e.g. `C:\fovds3d`,
+  and running setup again also works).
+
 **2. Start the server:** double-click **`start_server.pyw`** at the repo root. A pop-up
 asks for the IP address the server listens on (pre-filled with this machine's addresses
 and the last one you used) and a port (default 7860):
@@ -55,7 +67,7 @@ If double-clicking opens the file in an editor instead of running it:
   right-click > *Run as a Program*, or run it from a terminal: `python3 start_server.pyw`.
 
 **Without the launchers** (terminal only, e.g. over SSH): activate
-`Phase_Retrieval_stand_alone/.venv`, then from `Phase_Retrieval_stand_alone/` run
+`Phase_Retrieval_stand_alone/.venv` (or the short-path environment, if setup created one), then from `Phase_Retrieval_stand_alone/` run
 `python main.py --host <ip> --port <port>`. Use `--no-gui` to run PSF characterization
 headlessly instead (edit the `cfg = Config(...)` block in `main.py` first).
 

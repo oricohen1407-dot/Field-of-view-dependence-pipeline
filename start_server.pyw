@@ -8,7 +8,8 @@ import webbrowser
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "setup"))
-from launcher_common import APP_DIR, LogWindow, show_error, tk, ttk, messagebox, venv_python
+from launcher_common import (APP_DIR, BIG_BUTTON, LogWindow, show_error, tk, ttk, messagebox,
+                             use_big_buttons, venv_python)
 
 SETTINGS_PATH = APP_DIR / "config" / "launcher.json"
 DEFAULT_PORT = 7860
@@ -112,19 +113,25 @@ def run_server(host, port):
     win = LogWindow(root, "Server - FOV-dependent DeepSTORM3D")
     url = url_for(host, port)
     open_btn = ttk.Button(win.buttons, text="Open in browser", state="disabled",
-                          command=lambda: webbrowser.open(url))
+                          command=lambda: webbrowser.open(url), style=win.BUTTON_STYLE)
     open_btn.pack(side="left")
-    stop_btn = ttk.Button(win.buttons, text="Stop server", command=win.stop)
+    stop_btn = ttk.Button(win.buttons, text="Stop server", command=win.stop, style=win.BUTTON_STYLE)
     stop_btn.pack(side="right")
 
+    running_banner = None
+
     def on_ready(_match):
+        nonlocal running_banner
         open_btn.configure(state="normal")
-        win.status.set(f"Server running. Open {url} in a browser on any computer that can reach "
-                       "this machine. Closing this window stops the server.")
+        running_banner = win.banner(f"Server running at {url}\n\nOpen it in a browser on any computer "
+                                    "that can reach this machine. Closing this window stops the server.",
+                                    kind="info")
 
     def on_done(rc):
         stop_btn.configure(state="disabled")
         open_btn.configure(state="disabled")
+        if running_banner is not None:
+            running_banner.destroy()
         if win.stopped_by_user or rc == 0:
             win.status.set("Server stopped.")
         else:
@@ -142,7 +149,8 @@ def run_server(host, port):
     win.run([[venv_python(), "main.py", "--host", host, "--port", str(port)]], on_done)
 
 
-ttk.Button(form_buttons, text="Cancel", command=root.destroy).pack(side="right")
-ttk.Button(form_buttons, text="Start", command=start).pack(side="right", padx=(0, 8))
+use_big_buttons(root)
+ttk.Button(form_buttons, text="Cancel", command=root.destroy, style=BIG_BUTTON).pack(side="right")
+ttk.Button(form_buttons, text="Start", command=start, style=BIG_BUTTON).pack(side="right", padx=(0, 8))
 root.bind("<Return>", lambda _e: start())
 root.mainloop()
