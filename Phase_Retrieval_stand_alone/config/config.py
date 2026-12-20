@@ -93,7 +93,7 @@ class TrainingDataConfig:
     signal_range: str = "500, 3000"        # Nsig_range (photons/emitter)
     background_range: str = "80, 150"      # shot-noise VARIANCE (counts²), not a level; sqrt'd into shot_noise_background_range
     density_range: str = "1, 35"           # num_particles_range (emitters/frame); 35 matches root's max_num_particles default
-    zrange_um: str = ""                    # "" => inherit UserConfig.zrange at generation time
+    zrange_um: str = "0.0, 3.2"            # "" => inherit UserConfig.zrange at generation time; default fits the demo data
 
     # --- Secondary / advanced ---
     canvas_size_px: int = 121              # H = W of generated frames
@@ -109,7 +109,7 @@ class TrainingDataConfig:
     snr_subsample_frames: int = 10         # how many frames (pages) to read from that file (never the whole file)
 
     # --- Training NFP (z of best focus) — appended, keeps every index above stable ---
-    nfp_training_um: str = ""              # "" => midpoint of zmin/zmax at generation time; shifts only the simulated PSFs' defocus phase (z - NFP), not the z ground-truth labels, so emitters render on both sides of focus
+    nfp_training_um: str = "1.6"           # default fits the demo data; "" => midpoint of zmin/zmax at generation time; shifts only the simulated PSFs' defocus phase (z - NFP), not the z ground-truth labels, so emitters render on both sides of focus
 
 
 @dataclass

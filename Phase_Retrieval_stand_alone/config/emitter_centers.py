@@ -25,7 +25,7 @@ OFFAXIS_ZSTACK_FILES = [
 
 OFFAXIS_COORDS_PIXEL = [
     [765, 866],   # [r,c] in full camera coordinates
-    [180, 851],
+    [173, 851],
     [152, 364],
     [417, 146],
 
