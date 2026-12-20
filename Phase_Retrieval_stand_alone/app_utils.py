@@ -1,4 +1,6 @@
 import os
+import re
+import glob
 import csv
 import json
 import math
@@ -736,6 +738,10 @@ def phase_retrieval(param_dict, pr_dict, fig_flag=True):
         return out
 
     im_model.eval()
+    # drop earlier runs' per-bead stacks so only this run's beads are left to display
+    for old in glob.glob(os.path.join(save_dir, "*.tif")):
+        if os.path.basename(old).startswith(("exp_stack_", "sim_stack_", "montage_")):
+            os.remove(old)
     cnt = -1
     with torch.no_grad():
         for name, zst, x_um, y_um in stacks:
@@ -1260,6 +1266,29 @@ def list_experimental_data_file_info(path: str) -> int:
     return n_pages
 
 
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
+def resolve_user_path(path: str) -> str:
+    """Strips surrounding quotes (Windows "Copy as path") and resolves relative paths from the app folder."""
+    path = str(path).strip().strip('"').strip("'").strip()
+    return path if os.path.isabs(path) else os.path.normpath(os.path.join(APP_DIR, path))
+
+
+def list_experimental_frames(path: str) -> list:
+    """(file, page) for every frame: a multi-page TIFF, or a folder of TIFFs in natural name order."""
+    path = resolve_user_path(path)
+    if os.path.isdir(path):
+        files = [os.path.join(path, f) for f in os.listdir(path) if f.lower().endswith((".tif", ".tiff"))]
+        files.sort(key=lambda f: [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", os.path.basename(f))])
+        if not files:
+            raise ValueError(f"'{path}' contains no .tif/.tiff files.")
+        return [(f, i) for f in files for i in range(list_experimental_data_file_info(f))]
+    if not os.path.exists(path):
+        raise FileNotFoundError(f"'{path}' is not a file or folder accessible from this server.")
+    return [(path, i) for i in range(list_experimental_data_file_info(path))]
+
+
 def sample_experimental_frames(path: str, n_samples: int, attempts: int = 8, base_delay: float = 0.25) -> dict:
     """Opens the single TIFF file at `path` (tifffile.TiffFile -- reads only its page
     directory, not pixel data) and reads just an evenly-spaced SUBSAMPLE of up to n_samples of
@@ -1272,39 +1301,37 @@ def sample_experimental_frames(path: str, n_samples: int, attempts: int = 8, bas
     Retries opening the file on PermissionError, same rationale as gui.py's
     _read_tiff_with_retry: a file still being written by a live acquisition can be transiently
     locked."""
-    n_pages = list_experimental_data_file_info(path)
+    frames = list_experimental_frames(path)
+    n_pages = len(frames)
     n_samples = max(1, min(int(n_samples), n_pages))
     idxs = sorted(set(np.linspace(0, n_pages - 1, n_samples).round().astype(int).tolist()))
 
-    last_exc = None
-    tif = None
-    for attempt in range(attempts):
-        try:
-            tif = tifffile.TiffFile(path)
-            break
-        except PermissionError as exc:
-            last_exc = exc
-            time.sleep(base_delay * (attempt + 1))
-    if tif is None:
+    def _open(f):
+        last_exc = None
+        for attempt in range(attempts):
+            try:
+                return tifffile.TiffFile(f)
+            except PermissionError as exc:
+                last_exc = exc
+                time.sleep(base_delay * (attempt + 1))
         raise last_exc
 
     arrays = []
     ref_hw = None
-    try:
-        for idx in idxs:
-            arr = tif.pages[idx].asarray()
-            if arr.ndim != 2:
-                raise ValueError(f"page {idx} of '{path}': expected a flat 2D frame, got shape {arr.shape}.")
-            if ref_hw is None:
-                ref_hw = arr.shape
-            elif arr.shape != ref_hw:
-                raise ValueError(
-                    f"page {idx} is {arr.shape}, but page {idxs[0]} is {ref_hw} -- all sampled "
-                    f"frames must be the same size."
-                )
-            arrays.append(arr.astype(np.float32))
-    finally:
-        tif.close()
+    for idx in idxs:
+        f, page = frames[idx]
+        with _open(f) as tif:
+            arr = tif.pages[page].asarray()
+        if arr.ndim != 2:
+            raise ValueError(f"frame {idx} ('{os.path.basename(f)}' page {page}): expected a flat 2D frame, got shape {arr.shape}.")
+        if ref_hw is None:
+            ref_hw = arr.shape
+        elif arr.shape != ref_hw:
+            raise ValueError(
+                f"frame {idx} is {arr.shape}, but frame {idxs[0]} is {ref_hw} -- all sampled "
+                f"frames must be the same size."
+            )
+        arrays.append(arr.astype(np.float32))
 
     vmin = min(float(a.min()) for a in arrays)
     vmax = max(float(a.max()) for a in arrays)
@@ -2018,12 +2045,13 @@ def preview_inference_frame(param_dict: dict, inference_dict: dict, frame_index:
         return None, "Enter a valid checkpoint path first."
 
     exp_file = inference_dict['experimental_data_file']
-    if not exp_file or not os.path.isfile(exp_file):
-        return None, "Enter an experimental data file path first."
-    n_pages = list_experimental_data_file_info(exp_file)
-    frame_index = max(0, min(int(frame_index), n_pages - 1))
-    with tifffile.TiffFile(exp_file) as tif:
-        im_full = tif.pages[frame_index].asarray().astype(np.float32)
+    if not exp_file or not os.path.exists(resolve_user_path(exp_file)):
+        return None, "Enter an experimental data path (multi-frame TIFF or folder of frame TIFFs) first."
+    frames = list_experimental_frames(exp_file)
+    frame_index = max(0, min(int(frame_index), len(frames) - 1))
+    f, page = frames[frame_index]
+    with tifffile.TiffFile(f) as tif:
+        im_full = tif.pages[page].asarray().astype(np.float32)
 
     volume2xyz = Volume2XYZ(param_dict)
     xyz_um, conf = _localize_frame(net, volume2xyz, im_full, param_dict, inference_dict, device)
@@ -2039,7 +2067,7 @@ def preview_inference_frame(param_dict: dict, inference_dict: dict, frame_index:
         x_pix = xyz_um[:, 0] / (vs_xy * us) + cw_full
         y_pix = xyz_um[:, 1] / (vs_xy * us) + ch_full
         ax.scatter(x_pix, y_pix, s=20, facecolors='none', edgecolors='red', linewidths=1.2)
-    ax.set_title(f"page {frame_index}/{n_pages - 1} -- {xyz_um.shape[0]} detection(s)")
+    ax.set_title(f"frame {frame_index}/{len(frames) - 1} -- {xyz_um.shape[0]} detection(s)")
     ax.axis("off")
     return fig, f"Preview updated -- {xyz_um.shape[0]} detection(s) on page {frame_index}."
 
@@ -2058,7 +2086,8 @@ def run_inference(param_dict: dict, inference_dict: dict, live_box: dict = None,
     volume2xyz = Volume2XYZ(param_dict)
 
     exp_file = inference_dict['experimental_data_file']
-    n_frames = list_experimental_data_file_info(exp_file)
+    frames = list_experimental_frames(exp_file)
+    n_frames = len(frames)
 
     output_dir = inference_dict['output_dir']
     os.makedirs(output_dir, exist_ok=True)
@@ -2091,14 +2120,20 @@ def run_inference(param_dict: dict, inference_dict: dict, live_box: dict = None,
     loss_history = []
     recent_frames = []  # rolling buffer of (raw_frame, xyz_um) for the live overlay panels
 
-    with tifffile.TiffFile(exp_file) as tif:
+    tif, tif_path = None, None  # one open file at a time: a single stack or the current folder frame
+    try:
         for frame_idx in range(n_frames):
             if stop_event is not None and stop_event.is_set():
                 print(f"[INFER] stopped at frame {frame_idx}/{n_frames}")
                 stopped_early = True
                 break
 
-            im_full = tif.pages[frame_idx].asarray().astype(np.float32)
+            f, page = frames[frame_idx]
+            if f != tif_path:
+                if tif is not None:
+                    tif.close()
+                tif, tif_path = tifffile.TiffFile(f), f
+            im_full = tif.pages[page].asarray().astype(np.float32)
             do_debug = live_box is not None and (frame_idx % live_viz_every == 0)
             result = _localize_frame(net, volume2xyz, im_full, param_dict, inference_dict,
                                       device, collect_debug=do_debug)
@@ -2154,6 +2189,9 @@ def run_inference(param_dict: dict, inference_dict: dict, live_box: dict = None,
                     snapshot['recent_frames'] = list(recent_frames)
                 snapshot['version'] = live_box.get('version', 0) + 1
                 live_box.update(snapshot)
+    finally:
+        if tif is not None:
+            tif.close()
 
     _flush()
     elapsed_s = time.time() - t0

@@ -54,7 +54,7 @@ class AdvancedConfig:
     lr_sigma_mult: float = 1          # g_sigma LR multiplier;
     lr_d_mult: float = 5000           # mask displacement LR = lr_d_mult * learning_rate; matches root pipeline default
     lr_nfp_mult: float = 20           # NFP center-offset LR = lr_nfp_mult * learning_rate;
-    mask_warmup_epochs: int = 100      # initial epochs fitting phase_mask only from the on-axis bead, d/NFP/g_sigma frozen;
+    mask_warmup_epochs: int = 150      # initial epochs fitting phase_mask only from the on-axis bead, d/NFP/g_sigma frozen;
     live_debug_every_epochs: int = 20  # how often (epochs) the live GUI panel (loss/param graphs + PSF grid) refreshes
 
     # --- Per-bead fine alignment ---
@@ -105,7 +105,7 @@ class TrainingDataConfig:
     noise_offset_range: str = "0, 0"       # additive dark/readout offset
 
     # --- Experimental-data sampling (SNR calibration) — appended, keeps every index above stable ---
-    experimental_data_file: str = ""       # path to a single multi-page TIFF of real-data frames, accessible from the HOSTING SERVER, not the browser's machine
+    experimental_data_file: str = "../Microtubules_dSTORM/Experiment_50_frames"  # multi-page TIFF or folder of frame TIFFs on the HOSTING SERVER; default = demo data
     snr_subsample_frames: int = 10         # how many frames (pages) to read from that file (never the whole file)
 
     # --- Training NFP (z of best focus) — appended, keeps every index above stable ---
@@ -139,7 +139,7 @@ class TrainingRunConfig:
 class InferenceRunConfig:
     training_data_dir: str = ""
     checkpoint_path: str = ""
-    experimental_data_file: str = ""   # one multi-page TIFF -- same file Generate Training
+    experimental_data_file: str = "../Microtubules_dSTORM/Experiment_50_frames"   # multi-page TIFF or folder of frame TIFFs -- same data Generate Training
                                         # Data samples from
     output_dir: str = ""               # GUI default set at build time: PROJECT_DIR / "inference_results"
     device: str = "auto"               # "auto" | "cpu" | "cuda:N"

@@ -88,16 +88,20 @@ emission, 0.2 µm z-steps), so you only need to point the GUI at the files:
 2. **Configure:** when the pop-up asks whether you have calibration data to load from a
    folder, click **Yes, load a calibration folder**. Under **Browse for calibration data
    folder**, select the calibration folder above. Choose `center_x477_y573_2um.tif` as the
-   on-axis bead and click **Move to Central Bead field**. Leave NFP z-range, λ emission,
+   on-axis bead and click **Set as on-axis bead**. Leave NFP z-range, λ emission,
    d_min and d_max at their defaults.
+   *Optional:* to start phase retrieval from a tetrapod mask instead of a flat one, browse to
+   `Phase_Retrieval_stand_alone/demo_masks/tetrapod_mask_153x153.npy` under **Starting-guess
+   mask for phase retrieval (optional)** (sized for the default microscope parameters).
 3. **Run:** click **Run Characterize PSF** and wait for phase retrieval to finish. The live
    window shows the fitted mask and the measured vs. simulated PSFs as it converges.
-4. **Generate Training Data:** the phase retrieval results load automatically. Enter the
-   experiment-data folder above as the experimental data, click **Sample Frames**, and mark a
+4. **Generate Training Data:** the phase retrieval results load automatically, and the
+   experimental data field is already set to the experiment-data folder above (it also accepts a
+   single multi-frame TIFF). Click **Sample Frames**, and mark a
    no-emitter region and then a bright emitter on a frame. Click **Update Preview** to check the
    simulated frames, then **Simulate Training Data**.
 5. **Train Model:** click **Load Training Data**, then **Train Model**.
-6. **Inference:** click **Load Training Data**, enter the same experiment-data folder, and click
+6. **Inference:** click **Load Training Data** (the experimental data field is pre-filled with the same folder), and click
    **Run Inference** to localize the emitters in the 50 frames.
 
 > The sections below describe the repository's original, older `main.py`-driven

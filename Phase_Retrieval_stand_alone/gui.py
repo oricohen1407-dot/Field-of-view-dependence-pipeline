@@ -108,6 +108,17 @@ def _import_calib_folder(tif_paths: list) -> str:
 
 
 CRITICAL_CSS = """
+.status-error {
+    color: #e53935 !important;
+    font-size: 1.05rem !important;
+    font-weight: 600 !important;
+    border: 2px solid #e53935 !important;
+    background: rgba(229, 57, 53, 0.08) !important;
+}
+#onaxis_picker [data-testid="block-info"] {
+    font-size: 1.15rem;
+    font-weight: 600;
+}
 .critical-config {
     border: 2px solid #d9534f;
     border-radius: 10px;
@@ -313,6 +324,14 @@ SETUP_CROP_CURSOR_JS = """
         {'No-emitter region (baseline)': '#ff2828', 'Bright emitter (peak signal)': '#00dcff'},
         '#ff2828'
     ));
+
+    // status boxes are filled by the server without input events, so poll; long logs are skipped
+    const ERROR_RE = /(^|\\s)\\[?ERROR\\b/;
+    setInterval(() => {
+        document.querySelectorAll('textarea, input[type=text]').forEach(el => {
+            el.classList.toggle('status-error', el.value.length < 1500 && ERROR_RE.test(el.value));
+        });
+    }, 400);
 }
 """
 
@@ -826,7 +845,7 @@ def _discover_run_beads(results_dir: Path, expected_names: set | None = None) ->
 def _expected_bead_names(cfg: Config) -> set:
     """Bead names phase_retrieval() actually produces for this run's config — the exact same
     os.path.splitext(basename)[0] transform it applies when building each bead's 'name'."""
-    names = {Path(cfg.user.zstack_file).stem}
+    names = {"onaxis"}  # phase_retrieval() saves the on-axis bead under this name
     names.update(Path(f).stem for f in cfg.user.offaxis_zstack_files)
     return names
 
@@ -1094,11 +1113,18 @@ def fields_to_config(
     )
 
 
+# (results key, box label, decimals shown)
+PR_PARAMS = [("d_um", "d: mask distance from BFP (µm)", 1), ("g_sigma", "g_sigma (PSF blur)", 3),
+             ("nfp_offset_um", "NFP offset (µm)", 3), ("nfp_range_um", "NFP range (µm)", 2)]
+
+
+def _pr_results_mtime():
+    f = Path(RESULTS_DIR) / "results.json"
+    return f.stat().st_mtime if f.exists() else None
+
+
 def _load_pr_results_and_status():
-    """Loads Phase Retrieval's saved results (RESULTS_DIR/results.json + phase_mask.npy) if
-    present -- shared by GUI startup (auto-load the latest finished calibration into the
-    Generate Training Data tab) and the manual "Load Phase Retrieval Results" button (refresh
-    after running a new calibration in the same session)."""
+    """Loads Phase Retrieval's saved results (RESULTS_DIR/results.json + phase_mask.npy) if present."""
     # results.json/phase_mask.npy are written non-atomically (plain json.dump/np.save, no
     # temp-file+rename) -- a load landing mid-write could hit a truncated/locked file.
     try:
@@ -1107,9 +1133,21 @@ def _load_pr_results_and_status():
         return None, f"[ERROR] Could not load Phase Retrieval results: {exc}"
     if results is None:
         return None, "No Phase Retrieval results found yet — run Phase Retrieval first (Configure + Run tabs)."
-    status = (f"Loaded: d={results['d_um']:.1f} um, g_sigma={results['g_sigma']:.3f}, "
-              f"nfp_offset={results['nfp_offset_um']:.3f} um, nfp_range={results['nfp_range_um']:.2f} um.")
-    return results, status
+    return results, "Loaded the latest Phase Retrieval results."
+
+
+def _td_pr_outputs(mask_path, overrides):
+    """(results, status, *box values): latest PR results with the optional mask file and user overrides applied."""
+    results, status = _apply_mask_override(*_load_pr_results_and_status(), mask_path)
+    if results is None:
+        return (None, status) + (None,) * len(PR_PARAMS)
+    fitted = {k: round(results[k], dec) for k, _, dec in PR_PARAMS}
+    if overrides:
+        results = dict(results, **overrides)
+        names = {k: label.split(" (")[0].split(":")[0] for k, label, _ in PR_PARAMS}
+        status += " Overridden by you: " + ", ".join(
+            f"{names[k]} {fitted[k]} → {v}" for k, v in overrides.items()) + "."
+    return (results, status) + tuple(round(results[k], dec) for k, _, dec in PR_PARAMS)
 
 
 def _apply_mask_override(results, status, mask_path):
@@ -1135,14 +1173,26 @@ def build_demo() -> gr.Blocks:
     # Auto-load whatever Phase Retrieval results already exist on disk (RESULTS_DIR), so the
     # Generate Training Data tab starts pre-loaded with the latest finished calibration instead
     # of requiring a manual "Load Phase Retrieval Results" click every time the app is opened.
-    initial_pr_results, initial_pr_status = _load_pr_results_and_status()
+    initial_pr_mtime = _pr_results_mtime()
+    initial_pr_results, initial_pr_status, *initial_pr_values = _td_pr_outputs("", None)
+
+    stage_ids = ["configure", "run", "training_data", "train", "inference"]
+    stage_nav = []  # (button, index of the tab it opens)
+
+    def _stage_nav(i):
+        with gr.Row():
+            if i > 0:
+                stage_nav.append((gr.Button("◀ Previous stage", scale=0, min_width=180), i - 1))
+            gr.Column(scale=1, min_width=0)
+            if i < len(stage_ids) - 1:
+                stage_nav.append((gr.Button("Next stage ▶", variant="primary", scale=0, min_width=180), i + 1))
 
     with gr.Blocks(title="DeepSTORM3D — FOV-dependance") as demo:
         gr.HTML(f"<style>{CRITICAL_CSS}</style>")
         gr.Markdown("# DeepSTORM3D — FOV-dependance PSF Characterization")
 
-        with gr.Tabs():
-            with gr.Tab("Configure"):
+        with gr.Tabs() as main_tabs:
+            with gr.Tab("Configure", id="configure"):
                 with gr.Column(visible=True) as calib_modal:
                     with gr.Column(elem_id="calib-mode-modal"):
                         with gr.Column(elem_classes=["calib-modal-card"]):
@@ -1218,8 +1268,9 @@ def build_demo() -> gr.Blocks:
                                 with gr.Column():
                                     onaxis_picker = gr.Dropdown(
                                         label="Which file is the on-axis (central) bead?", choices=[],
+                                        elem_id="onaxis_picker",
                                     )
-                                    move_onaxis_btn = gr.Button("Move to Central Bead field")
+                                    move_onaxis_btn = gr.Button("Set as on-axis bead")
                             scan_status = gr.Textbox(
                                 show_label=False, interactive=False,
                                 placeholder="Folder scan status appears here",
@@ -1331,7 +1382,9 @@ def build_demo() -> gr.Blocks:
                         a_dbg_ev   = gr.Number(label="Debug every N epochs",            value=defaults[40], precision=0)
                         a_dbg_max  = gr.Textbox(label="debug_max_emitters (empty=auto)", value=defaults[41])
 
-            with gr.Tab("Run"):
+                _stage_nav(0)
+
+            with gr.Tab("Run", id="run"):
                 a_dbg_bfp = gr.Checkbox(label="Save debug images to disk", value=defaults[39])
                 with gr.Row(equal_height=True):
                     run_btn = gr.Button("Run Characterize PSF", variant="primary")
@@ -1362,19 +1415,24 @@ def build_demo() -> gr.Blocks:
                     interactive=False,
                 )
 
-            with gr.Tab("Generate Training Data") as td_tab:
+                _stage_nav(1)
+
+            with gr.Tab("Generate Training Data", id="training_data") as td_tab:
                 gr.Markdown(
                     "### 1. Load fitted PSF parameters from Phase Retrieval\n"
-                    "The latest Phase Retrieval results load automatically when this tab opens."
+                    "The latest Phase Retrieval results load automatically. To try other values, "
+                    "click **Override**, edit the boxes, then click **Apply**."
                 )
                 with gr.Row(equal_height=True):
-                    td_load_pr_btn = gr.Button("Reload Phase Retrieval Results")
-                    td_pr_status = gr.Textbox(
-                        show_label=False, interactive=False, value=initial_pr_status,
-                        placeholder="Click to load the latest fitted d / g_sigma / NFP offset / phase mask.",
-                    )
+                    td_pr_boxes = [gr.Number(label=label, value=v, interactive=False)
+                                   for (_, label, _), v in zip(PR_PARAMS, initial_pr_values)]
+                td_pr_override_btn = gr.Button("Override")
+                td_pr_status = gr.Textbox(show_label=False, interactive=False, value=initial_pr_status)
                 td_pr_results_state = gr.State(initial_pr_results)
                 td_mask_override = gr.State("")
+                td_pr_overrides = gr.State(None)
+                td_pr_editing = gr.State(False)
+                td_pr_mtime = gr.State(initial_pr_mtime)
                 with gr.Accordion("Use a different phase mask (optional)", open=False):
                     td_mask_file = gr.File(
                         label="Browse for a .npy / .mat mask (replaces only the Phase Retrieval mask)",
@@ -1385,7 +1443,7 @@ def build_demo() -> gr.Blocks:
                 gr.Markdown("**Server-side file path — only a small subsample is read.**")
                 with gr.Row(equal_height=True):
                     td_exp_data_file = gr.Textbox(
-                        label="Experimental data file (path on the server hosting this GUI)",
+                        label="Experimental data: multi-frame TIFF or folder of frame TIFFs (path on the server hosting this GUI)",
                         value=defaults[78],
                     )
                     td_subsample_n = gr.Number(
@@ -1469,7 +1527,9 @@ def build_demo() -> gr.Blocks:
                     td_stop_btn = gr.Button("Stop", variant="stop", interactive=False)
                 td_log_out = gr.Textbox(label="Output Log", lines=15, interactive=False)
 
-            with gr.Tab("Train Model"):
+                _stage_nav(2)
+
+            with gr.Tab("Train Model", id="train"):
                 gr.Markdown("### 1. Load Training Data")
                 with gr.Row(equal_height=True):
                     train_load_td_btn = gr.Button("Load Training Data")
@@ -1528,7 +1588,9 @@ def build_demo() -> gr.Blocks:
                 )
                 train_log_out = gr.Textbox(label="Output Log", lines=15, interactive=False)
 
-            with gr.Tab("Inference"):
+                _stage_nav(3)
+
+            with gr.Tab("Inference", id="inference"):
                 gr.Markdown("### 1. Load Training Data")
                 with gr.Row(equal_height=True):
                     infer_load_td_btn = gr.Button("Load Training Data")
@@ -1548,7 +1610,7 @@ def build_demo() -> gr.Blocks:
                         infer_checkpoint_path = gr.Textbox(label="Checkpoint path", value=defaults[82])
                     with gr.Row(equal_height=True):
                         infer_exp_data_file = gr.Textbox(
-                            label="Experimental data file (path on the server hosting this GUI)",
+                            label="Experimental data: multi-frame TIFF or folder of frame TIFFs (path on the server hosting this GUI)",
                             value=defaults[83],
                         )
                         infer_output_dir = gr.Textbox(
@@ -1587,6 +1649,8 @@ def build_demo() -> gr.Blocks:
                     placeholder="CSV output paths appear here once inference finishes.",
                 )
                 infer_log_out = gr.Textbox(label="Output Log", lines=15, interactive=False)
+
+                _stage_nav(4)
 
         # component list — order MUST match config_to_fields / fields_to_config
         all_fields = [
@@ -2162,12 +2226,32 @@ def build_demo() -> gr.Blocks:
 
         # ── Generate Training Data tab handlers ─────────────────────────────────
 
-        def on_td_load_pr(mask_path):
-            return _apply_mask_override(*_load_pr_results_and_status(), mask_path)
+        def on_td_tab_select(mask_path, overrides, seen_mtime):
+            # reload only when a new Phase Retrieval result was saved; that also drops the user's overrides
+            mtime = _pr_results_mtime()
+            if mtime == seen_mtime:
+                return (gr.skip(),) * (6 + len(PR_PARAMS))
+            results, status, *vals = _td_pr_outputs(mask_path, None)
+            return (False, gr.update(value="Override"), None, mtime, results, status,
+                    *[gr.update(value=v, interactive=False) for v in vals])
 
-        def on_td_mask_upload(tmp_path):
+        def on_td_pr_override(editing, mask_path, *values):
+            # first click unlocks the boxes; second click (now "Apply") applies them and locks again
+            results, _ = _load_pr_results_and_status()
+            if results is None:
+                return (gr.skip(),) * (5 + len(PR_PARAMS))
+            if not editing:
+                return (True, gr.update(value="Apply"), gr.skip(), gr.skip(), gr.skip(),
+                        *[gr.update(interactive=True)] * len(PR_PARAMS))
+            overrides = {k: float(v) for (k, _, dec), v in zip(PR_PARAMS, values)
+                         if v is not None and float(v) != round(results[k], dec)}
+            results, status, *vals = _td_pr_outputs(mask_path, overrides)
+            return (False, gr.update(value="Override"), overrides or None, results, status,
+                    *[gr.update(value=v, interactive=False) for v in vals])
+
+        def on_td_mask_upload(tmp_path, overrides):
             mask_path = _import_starting_mask(tmp_path)
-            return (mask_path,) + on_td_load_pr(mask_path)
+            return (mask_path,) + _td_pr_outputs(mask_path, overrides)
 
         def on_td_exp_file_change(path):
             """Fires as soon as the user enters/edits the experimental-data file path, before
@@ -2178,16 +2262,17 @@ def build_demo() -> gr.Blocks:
             if not path or not str(path).strip():
                 return gr.skip()
             try:
-                n_pages = app_utils.list_experimental_data_file_info(str(path).strip())
+                n_frames = len(app_utils.list_experimental_frames(str(path).strip()))
             except Exception as exc:
-                return f"[ERROR] {exc} Please re-select a different file."
-            return f"✓ Found {n_pages} page(s)/frame(s) in this file."
+                return f"[ERROR] {exc} Please enter a different path."
+            kind = "folder" if os.path.isdir(app_utils.resolve_user_path(path)) else "file"
+            return f"✓ Found {n_frames} frame(s) in this {kind}."
 
         def on_td_sample_frames(path, n_samples):
             no_slider = gr.update(minimum=0, maximum=1, value=0)
             if not path or not str(path).strip():
                 return (None, None, None, None,
-                        "Enter an experimental data file path (on the server hosting this GUI) first.",
+                        "Enter an experimental data path (on the server hosting this GUI) first.",
                         no_slider)
             try:
                 sample = app_utils.sample_experimental_frames(str(path).strip(), n_samples)
@@ -2200,7 +2285,7 @@ def build_demo() -> gr.Blocks:
             # normal/expected edge case here, which would otherwise crash with maximum=0=minimum.
             t_update = gr.update(minimum=0, maximum=max(sample["T"] - 1, 1), value=mid_t, step=1,
                                   interactive=sample["T"] > 1)
-            status = f"Sampled {sample['T']} of {sample['total_pages_in_file']} page(s) from '{path}'."
+            status = f"Sampled {sample['T']} of {sample['total_pages_in_file']} frame(s) from '{path}'."
             return frame_state, None, None, rgb, status, t_update
 
         def _render_td_marks(frame_state, t, noise_bbox, emitter_bbox):
@@ -2766,13 +2851,21 @@ def build_demo() -> gr.Blocks:
             inputs=[emitters_state, results_beads_state, raw_stack_state],
             outputs=[results_dropdown, results_image, results_plot, results_status],
         )
-        td_load_pr_btn.click(fn=on_td_load_pr, inputs=[td_mask_override], outputs=[td_pr_results_state, td_pr_status])
-        td_tab.select(fn=on_td_load_pr, inputs=[td_mask_override], outputs=[td_pr_results_state, td_pr_status])
+        td_pr_outs = [td_pr_results_state, td_pr_status] + td_pr_boxes
+        td_tab.select(fn=on_td_tab_select, inputs=[td_mask_override, td_pr_overrides, td_pr_mtime],
+                      outputs=[td_pr_editing, td_pr_override_btn, td_pr_overrides, td_pr_mtime] + td_pr_outs)
+        for btn, j in stage_nav:
+            ev = btn.click(fn=lambda j=j: gr.Tabs(selected=stage_ids[j]), outputs=main_tabs)
+            if stage_ids[j] == "training_data":
+                ev.then(fn=on_td_tab_select, inputs=[td_mask_override, td_pr_overrides, td_pr_mtime],
+                        outputs=[td_pr_editing, td_pr_override_btn, td_pr_overrides, td_pr_mtime] + td_pr_outs)
+        td_pr_override_btn.click(fn=on_td_pr_override, inputs=[td_pr_editing, td_mask_override] + td_pr_boxes,
+                                 outputs=[td_pr_editing, td_pr_override_btn, td_pr_overrides] + td_pr_outs)
         td_mask_file.upload(
-            fn=on_td_mask_upload, inputs=[td_mask_file], outputs=[td_mask_override, td_pr_results_state, td_pr_status],
+            fn=on_td_mask_upload, inputs=[td_mask_file, td_pr_overrides], outputs=[td_mask_override] + td_pr_outs,
         )
         td_mask_file.clear(
-            fn=lambda: ("",) + on_td_load_pr(""), outputs=[td_mask_override, td_pr_results_state, td_pr_status],
+            fn=lambda ov: ("",) + _td_pr_outputs("", ov), inputs=[td_pr_overrides], outputs=[td_mask_override] + td_pr_outs,
         )
         td_exp_data_file.change(
             fn=on_td_exp_file_change, inputs=[td_exp_data_file], outputs=[td_sample_status],
