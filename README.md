@@ -71,6 +71,35 @@ If double-clicking opens the file in an editor instead of running it:
 `python main.py --host <ip> --port <port>`. Use `--no-gui` to run PSF characterization
 headlessly instead (edit the `cfg = Config(...)` block in `main.py` first).
 
+### Demo: try the full pipeline on the included data
+
+The repository ships with a small demo dataset, so you can run every stage without your own
+data:
+
+- **Calibration folder:** `Phase_Retrieval_stand_alone/2026_02_16_microtubules/beads_shiftedFOV_afterExperiment/`
+  (bead z-stacks already cropped around 11 emitters; the on-axis one is `center_x477_y573_2um.tif`)
+- **Experiment data:** `Microtubules_dSTORM/Experiment_50_frames/` (50 frames of a microtubule
+  dSTORM acquisition)
+
+The default parameters already match this data (×100 / NA 1.45 oil objective, 0.67 µm
+emission, 0.2 µm z-steps), so you only need to point the GUI at the files:
+
+1. Run setup and start the server as described above, then open the GUI in a browser.
+2. **Configure:** when the pop-up asks whether you have calibration data to load from a
+   folder, click **Yes, load a calibration folder**. Under **Browse for calibration data
+   folder**, select the calibration folder above. Choose `center_x477_y573_2um.tif` as the
+   on-axis bead and click **Move to Central Bead field**. Leave NFP z-range, λ emission,
+   d_min and d_max at their defaults.
+3. **Run:** click **Run Characterize PSF** and wait for phase retrieval to finish. The live
+   window shows the fitted mask and the measured vs. simulated PSFs as it converges.
+4. **Generate Training Data:** the phase retrieval results load automatically. Enter the
+   experiment-data folder above as the experimental data, click **Sample Frames**, and mark a
+   no-emitter region and then a bright emitter on a frame. Click **Update Preview** to check the
+   simulated frames, then **Simulate Training Data**.
+5. **Train Model:** click **Load Training Data**, then **Train Model**.
+6. **Inference:** click **Load Training Data**, enter the same experiment-data folder, and click
+   **Run Inference** to localize the emitters in the 50 frames.
+
 > The sections below describe the repository's original, older `main.py`-driven
 > pipeline at the repo root (edit `main.py` directly, no GUI/launchers). It's kept
 > for reference but superseded by the GUI above for everyday use.
