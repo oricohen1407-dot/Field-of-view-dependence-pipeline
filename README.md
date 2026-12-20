@@ -77,7 +77,7 @@ The repository ships with a small demo dataset, so you can run every stage witho
 data:
 
 - **Calibration folder:** `Phase_Retrieval_stand_alone/2026_02_16_microtubules/beads_shiftedFOV_afterExperiment/`
-  (bead z-stacks already cropped around 11 emitters; the on-axis one is `center_x477_y573_2um.tif`)
+  (121×121 bead z-stacks cropped around 8 emitters; the on-axis one is `center_x477_y573_2um.tif`)
 - **Experiment data:** `Microtubules_dSTORM/Experiment_50_frames/` (50 frames of a microtubule
   dSTORM acquisition)
 

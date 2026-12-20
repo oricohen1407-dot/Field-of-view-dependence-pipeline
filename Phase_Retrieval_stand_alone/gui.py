@@ -1175,7 +1175,7 @@ def build_demo() -> gr.Blocks:
                                     height=90, elem_id="calib_raw_upload",
                                 )
                                 crop_size_input = gr.Number(
-                                    label="Crop size (px)", value=70, precision=0, elem_id="calib_crop_size",
+                                    label="Crop size (px)", value=121, precision=0, elem_id="calib_crop_size",
                                 )
                             z_slider = gr.Slider(label="Z-slice (browse)", minimum=0, maximum=1, step=1, value=0)
                             with gr.Row(equal_height=True):
@@ -1945,7 +1945,7 @@ def build_demo() -> gr.Blocks:
             marked = _render_raw_frame(stack_state, z, [])
             cleared_fields = ("", "", "[]", "", "[]")
             reset_locks = (
-                gr.update(interactive=True, value=70), gr.update(interactive=True), gr.update(interactive=True),
+                gr.update(interactive=True, value=121), gr.update(interactive=True), gr.update(interactive=True),
             )
             return (
                 [], None, 0, z_last, _range_display_text(0, z_last, Z), marked, None,
