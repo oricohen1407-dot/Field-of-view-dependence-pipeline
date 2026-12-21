@@ -1698,7 +1698,7 @@ class Sampling():
         xyz[:, 1] = (xyz[:, 1] - (self.HH-1) / 2) * self.vs_xy
         xyz[:, 2] = (xyz[:, 2]+0.5) * self.vs_z + self.zrange[0]
 
-        Nphotons = np.random.randint(self.Nsig_range[0], self.Nsig_range[1], num_particles)
+        Nphotons = np.random.randint(int(self.Nsig_range[0]), int(self.Nsig_range[1]) + 1, num_particles)  # max inclusive, so min == max is allowed
         xyzps = np.c_[xyz, Nphotons]
 
         blob3d = np.exp(-0.5 * ((self.xx - xyz_local[:, 0, np.newaxis, np.newaxis, np.newaxis]) ** 2 +

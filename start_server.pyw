@@ -117,6 +117,9 @@ def run_server(host, port):
     open_btn.pack(side="left")
     stop_btn = ttk.Button(win.buttons, text="Stop server", command=win.stop, style=win.BUTTON_STYLE)
     stop_btn.pack(side="right")
+    # a fresh process each time, so code changes apply and nothing carries over from the last run
+    relaunch_btn = ttk.Button(win.buttons, text="Relaunch server", style=win.BUTTON_STYLE,
+                              command=lambda: relaunch())
 
     running_banner = None
 
@@ -128,10 +131,15 @@ def run_server(host, port):
                                     kind="info")
 
     def on_done(rc):
+        nonlocal running_banner
         stop_btn.configure(state="disabled")
         open_btn.configure(state="disabled")
         if running_banner is not None:
             running_banner.destroy()
+            running_banner = None
+        stop_btn.pack_forget()
+        relaunch_btn.configure(state="normal")
+        relaunch_btn.pack(side="right")
         if win.stopped_by_user or rc == 0:
             win.status.set("Server stopped.")
         else:
@@ -143,10 +151,30 @@ def run_server(host, port):
         win.stop()
         root.destroy()
 
+    def launch():
+        win.watch(r"Running on local URL", on_ready)
+        win.status.set(f"Starting server on {host}:{port} ...")
+        win.run([[venv_python(), "main.py", "--host", host, "--port", str(port)]], on_done)
+
+    def relaunch(tries=20):
+        relaunch_btn.configure(state="disabled")
+        try:
+            check_bindable(host, port)
+        except OSError:
+            if tries > 0:  # the old process may still be releasing the port
+                root.after(500, relaunch, tries - 1)
+                return
+            relaunch_btn.configure(state="normal")
+            win.status.set(f"Port {port} on {host} is still in use; try Relaunch again in a moment.")
+            return
+        relaunch_btn.pack_forget()
+        stop_btn.configure(state="normal")
+        stop_btn.pack(side="right")
+        win.reset()
+        launch()
+
     root.protocol("WM_DELETE_WINDOW", on_close)
-    win.watch(r"Running on local URL", on_ready)
-    win.status.set(f"Starting server on {host}:{port} ...")
-    win.run([[venv_python(), "main.py", "--host", host, "--port", str(port)]], on_done)
+    launch()
 
 
 use_big_buttons(root)

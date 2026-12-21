@@ -1355,12 +1355,11 @@ def temporal_noise_baseline(stack: np.ndarray, bbox):
     return float(bg_trace.mean()), float(bg_trace.std())
 
 
-def temporal_peak(stack: np.ndarray, bbox) -> float:
-    """Max pixel value within bbox across every frame of `stack` (Z,H,W) -- catches a blinking
-    emitter at its brightest automatically, instead of requiring the single best Z-slice to
-    already be the one marked."""
+def temporal_peak(stack: np.ndarray, bbox, percentile: float = 100.0) -> float:
+    """Percentile (100 = max) of the pixel values within bbox across every frame of `stack` (Z,H,W);
+    a percentile below 100 ignores a few outlier pixels."""
     r0, r1, c0, c1 = bbox
-    return float(stack[:, r0:r1, c0:c1].max())
+    return float(np.percentile(stack[:, r0:r1, c0:c1], percentile))
 
 
 def estimate_signal_range(param_dict: dict, baseline_mu: float, exp_maxv: float, photon_count: float = 1e4):

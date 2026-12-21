@@ -119,6 +119,13 @@ CRITICAL_CSS = """
     font-size: 1.15rem;
     font-weight: 600;
 }
+#td_sliders { gap: 4px !important; }
+#td_sliders .row { gap: 6px !important; }
+#td_sliders .block { padding: 2px 8px !important; }
+#td_sliders [data-testid="block-info"] { margin-bottom: 0 !important; font-size: 0.85rem; }
+#td_samples img, #td_real img { image-rendering: pixelated; }
+/* real crop sits at the frame image's vertical middle (bottom padding offsets the frame slider below the image) */
+#td_real_col { align-self: stretch; justify-content: center; padding-bottom: var(--td-real-shift, 90px); }
 .critical-config {
     border: 2px solid #d9534f;
     border-radius: 10px;
@@ -244,12 +251,6 @@ SETUP_CROP_CURSOR_JS = """
         const v = inp ? parseFloat(inp.value) : NaN;
         return (isNaN(v) || v <= 0) ? 0 : v;
     }
-    function readRadioColor(elemId, colorMap, fallback) {
-        const el = document.getElementById(elemId);
-        const checked = el ? el.querySelector('input[type=radio]:checked') : null;
-        if (checked && colorMap[checked.value]) return colorMap[checked.value];
-        return fallback;
-    }
     function calibPickLabel() {
         const el = document.getElementById('calib_setup_instruction');
         const text = el ? el.innerText : '';
@@ -319,11 +320,16 @@ SETUP_CROP_CURSOR_JS = """
     }
 
     setupCropCursor('calib_raw_image', 'calib_crop_size', 'calib_crop_size', '#ff2828', calibPickLabel);
-    setupCropCursor('td_frame_image', 'td_mark_size', 'td_mark_size', () => readRadioColor(
-        'td_mark_mode',
-        {'No-emitter region (baseline)': '#ff2828', 'Bright emitter (peak signal)': '#00dcff'},
-        '#ff2828'
-    ));
+    setupCropCursor('td_frame_image', 'td_canvas_size', 'td_canvas_size', '#ff2828');
+
+    // centre the real crop on the frame image (not on frame + slider) by padding its column's bottom
+    setInterval(() => {
+        const frame = document.getElementById('td_frame_image');
+        const col = document.getElementById('td_real_col');
+        if (!frame || !col || !col.parentElement || !frame.offsetHeight) return;
+        const gap = col.parentElement.getBoundingClientRect().bottom - frame.getBoundingClientRect().bottom;
+        col.style.setProperty('--td-real-shift', Math.max(0, Math.round(gap)) + 'px');
+    }, 400);
 
     // status boxes are filled by the server without input events, so poll; long logs are skipped
     const ERROR_RE = /(^|\\s)\\[?ERROR\\b/;
@@ -629,7 +635,7 @@ def _build_inference_live_figure(live_box: dict):
     ground truth, so this measures how well each tile's own decoded points reproduce its own
     raw predicted density -- see app_utils._self_consistency_loss), a separator, then the most
     recently processed throttled frames on the right, each with its detections overlaid in one
-    color, all sharing one display scale (same reasoning as _build_td_preview_figure's shared
+    color, all sharing one display scale (same reasoning as the Generate Training Data preview's shared
     vmin/vmax: without it, a frame with many/bright detections would auto-contrast away
     exactly the texture being sanity-checked). Same object-oriented Figure + FigureCanvasAgg
     convention as _build_train_live_figure."""
@@ -755,8 +761,32 @@ def _normalize_slice(slice2d: np.ndarray, vmin: float, vmax: float) -> np.ndarra
 _PENDING_BOX_COLOR = (255, 40, 40)     # red — current unconfirmed click
 _CONFIRMED_BOX_COLOR = (255, 230, 0)   # yellow — already-saved OFF-axis emitter crops
 _ONAXIS_BOX_COLOR = (60, 220, 90)      # green — the on-axis (central) emitter crop, distinct from off-axis
-_TD_EMITTER_BOX_COLOR = (0, 220, 255)  # cyan — Generate Training Data tab's marked bright-emitter region
 _BOX_THICKNESS = 2
+
+
+def _td_slider_range(lo_val, hi_val, default_max, step):
+    """Slider bounds that always contain the current values."""
+    top = max(float(default_max), float(hi_val or 0) * 1.5, float(lo_val or 0) * 1.5)
+    return dict(minimum=min(0.0, float(lo_val or 0)), maximum=top, step=step)
+
+
+def _td_gray(img, hi):
+    return (np.clip(np.asarray(img, np.float32) / hi, 0, 1) * 255).astype(np.uint8)
+
+
+def _td_rgb2x(gray):
+    return np.repeat(np.repeat(np.stack([gray] * 3, axis=-1), 2, axis=0), 2, axis=1)
+
+
+def _td_samples_strip(sims, hi):
+    """Simulated frames side by side on the fixed 0..hi scale of the user's crop."""
+    h = max(sm.shape[0] for sm in sims)
+    parts = []
+    for sm in sims:
+        col = np.full((h, sm.shape[1]), 255, np.uint8)
+        col[:sm.shape[0]] = _td_gray(sm, hi)
+        parts += [col, np.full((h, 4), 255, np.uint8)]
+    return _td_rgb2x(np.concatenate(parts[:-1], axis=1))
 
 
 def _draw_box(rgb: np.ndarray, bbox, color, thickness: int = _BOX_THICKNESS) -> None:
@@ -1439,7 +1469,7 @@ def build_demo() -> gr.Blocks:
                         file_types=[".npy", ".mat"], type="filepath", height=110,
                     )
 
-                gr.Markdown("### 2. Sample frames from your experimental data and mark two reference regions")
+                gr.Markdown("### 2. Compare simulated training frames with your data")
                 gr.Markdown("**Server-side file path — only a small subsample is read.**")
                 with gr.Row(equal_height=True):
                     td_exp_data_file = gr.Textbox(
@@ -1455,50 +1485,51 @@ def build_demo() -> gr.Blocks:
                         show_label=False, interactive=False,
                         placeholder="Click to read an evenly-spaced subsample of frames from the file above.",
                     )
-                with gr.Row(equal_height=True):
-                    with gr.Column():
-                        td_mark_mode = gr.Radio(
-                            ["No-emitter region (baseline)", "Bright emitter (peak signal)"],
-                            value="No-emitter region (baseline)",
-                            label="What to mark: no-emitter region, then bright emitter",
-                            elem_id="td_mark_mode",
-                        )
-                        td_mark_size = gr.Number(
-                            label="Marked-patch size (px)", value=40, precision=0, elem_id="td_mark_size",
-                        )
-                td_t_slider = gr.Slider(label="T (sampled frame, browse)", minimum=0, maximum=1, step=1, value=0)
                 td_frame_state = gr.State(None)
-                td_noise_bbox_state = gr.State(None)
-                td_emitter_bbox_state = gr.State(None)
-                td_frame_image = gr.Image(
-                    label="Click to mark the selected region type", interactive=False,
-                    elem_id="td_frame_image",
-                )
-                td_noise_status = gr.Textbox(
-                    show_label=False, interactive=False,
-                    placeholder="Sample frames above, then mark both a no-emitter and a bright-emitter region.",
-                )
+                td_square_state = gr.State(None)  # (r0, r1, c0, c1) of the picked area, full-frame px
+                td_seed_state = gr.State(0)       # fixed per picked area so slider changes redraw the same emitters
+                td_view_state = gr.State(None)    # {"baseline", "hi"}: display scale fixed when the area is picked
+                with gr.Row(equal_height=False):
+                    with gr.Column(scale=3, min_width=260):
+                        td_frame_image = gr.Image(
+                            label="Click an area (square = one training frame)", interactive=False,
+                            elem_id="td_frame_image",
+                        )
+                        td_t_slider = gr.Slider(label="Sampled frame", minimum=0, maximum=1, step=1, value=0)
+                    with gr.Column(scale=1, min_width=120, elem_id="td_real_col"):
+                        td_real_image = gr.Image(label="Your data", interactive=False, buttons=[],
+                                                 elem_id="td_real")
+                    with gr.Column(scale=5, elem_id="td_sliders"):
+                        td_samples_image = gr.Image(
+                            label="4 simulated training frames (same brightness scale as your data)",
+                            interactive=False, elem_id="td_samples",
+                        )
+                        with gr.Row():
+                            td_sig_min = gr.Slider(label="Signal min (photons)", value=defaults[47], **_td_slider_range(defaults[47], defaults[48], 20000, 50))
+                            td_sig_max = gr.Slider(label="Signal max (photons)", value=defaults[48], **_td_slider_range(defaults[47], defaults[48], 20000, 50))
+                        with gr.Row():
+                            td_bg_min = gr.Slider(label="Background noise variance min (counts²)", value=defaults[49], **_td_slider_range(defaults[49], defaults[50], 1000, 1))
+                            td_bg_max = gr.Slider(label="Background noise variance max (counts²)", value=defaults[50], **_td_slider_range(defaults[49], defaults[50], 1000, 1))
+                        with gr.Row():
+                            td_density_min = gr.Slider(label="Emitters/frame min", value=defaults[51], **_td_slider_range(defaults[51], defaults[52], 100, 1))
+                            td_density_max = gr.Slider(label="Emitters/frame max", value=defaults[52], **_td_slider_range(defaults[51], defaults[52], 100, 1))
+                        with gr.Row():
+                            td_zmin = gr.Slider(label="Z min (µm)", value=defaults[53], **_td_slider_range(defaults[53], defaults[54], 6, 0.05))
+                            td_zmax = gr.Slider(label="Z max (µm)", value=defaults[54], **_td_slider_range(defaults[53], defaults[54], 6, 0.05))
+                        td_diag_status = gr.Textbox(
+                            show_label=False, interactive=False,
+                            placeholder="Sample frames, then click an area on the frame to calibrate signal and background from it.",
+                        )
 
-                gr.Markdown("### 3. Parameters — adjust, then Update Preview")
-                with gr.Row(equal_height=True):
-                    td_sig_min = gr.Number(label="Signal min (photons)", value=defaults[47])
-                    td_sig_max = gr.Number(label="Signal max (photons)", value=defaults[48])
-                with gr.Row(equal_height=True):
-                    td_bg_min = gr.Number(label="Background noise variance min (counts²)", value=defaults[49])
-                    td_bg_max = gr.Number(label="Background noise variance max (counts²)", value=defaults[50])
-                with gr.Row(equal_height=True):
-                    td_density_min = gr.Number(label="Emitters/frame min", value=defaults[51], precision=0)
-                    td_density_max = gr.Number(label="Emitters/frame max", value=defaults[52], precision=0)
-                with gr.Row(equal_height=True):
-                    td_zmin = gr.Number(label="Z min (µm)", value=defaults[53])
-                    td_zmax = gr.Number(label="Z max (µm)", value=defaults[54])
+                gr.Markdown("### 3. More simulation settings")
                 td_nfp_training = gr.Number(
                     label="Training NFP (z of best focus, µm)", value=defaults[80],
                     info="Defaults to the midpoint of Z min/Z max. Shifts the simulated PSFs' "
                          "defocus so emitters above this z render as above focus and emitters "
                          "below it render as below focus, instead of all defocusing the same way.",
                 )
-                td_canvas_size = gr.Number(label="Training-frame canvas size (px)", value=defaults[55], precision=0)
+                td_canvas_size = gr.Number(label="Training-frame canvas size (px)", value=defaults[55], precision=0,
+                                           elem_id="td_canvas_size")
 
                 with gr.Accordion("Advanced", open=False):
                     with gr.Row(equal_height=True):
@@ -1511,12 +1542,6 @@ def build_demo() -> gr.Blocks:
                     with gr.Row(equal_height=True):
                         td_noise_off_min = gr.Number(label="Baseline / noise offset min (counts)", value=defaults[61])
                         td_noise_off_max = gr.Number(label="Baseline / noise offset max (counts)", value=defaults[62])
-
-                td_update_preview_btn = gr.Button("Update Preview")
-                td_preview_plot = gr.Plot(show_label=False)
-                td_preview_status = gr.Textbox(
-                    show_label=False, interactive=False, placeholder="Preview status appears here.",
-                )
 
                 gr.Markdown("### 4. Simulate Training Data")
                 with gr.Row(equal_height=True):
@@ -2268,189 +2293,119 @@ def build_demo() -> gr.Blocks:
             kind = "folder" if os.path.isdir(app_utils.resolve_user_path(path)) else "file"
             return f"✓ Found {n_frames} frame(s) in this {kind}."
 
-        def on_td_sample_frames(path, n_samples):
-            no_slider = gr.update(minimum=0, maximum=1, value=0)
-            if not path or not str(path).strip():
-                return (None, None, None, None,
-                        "Enter an experimental data path (on the server hosting this GUI) first.",
-                        no_slider)
-            try:
-                sample = app_utils.sample_experimental_frames(str(path).strip(), n_samples)
-            except Exception as exc:
-                return None, None, None, None, f"[ERROR] {exc}", no_slider
-            frame_state = sample
-            mid_t = sample["T"] // 2
-            rgb = _render_td_marks(frame_state, mid_t, None, None)
-            # gr.Slider requires minimum < maximum strictly -- a single sampled frame (T=1) is a
-            # normal/expected edge case here, which would otherwise crash with maximum=0=minimum.
-            t_update = gr.update(minimum=0, maximum=max(sample["T"] - 1, 1), value=mid_t, step=1,
-                                  interactive=sample["T"] > 1)
-            status = f"Sampled {sample['T']} of {sample['total_pages_in_file']} frame(s) from '{path}'."
-            return frame_state, None, None, rgb, status, t_update
-
-        def _render_td_marks(frame_state, t, noise_bbox, emitter_bbox):
-            t = max(0, min(int(t), frame_state["T"] - 1))
-            gray = _normalize_slice(frame_state["arrays"][t], frame_state["vmin"], frame_state["vmax"])
-            rgb = np.stack([gray, gray, gray], axis=-1).copy()
-            if noise_bbox is not None:
-                _draw_box(rgb, noise_bbox, _PENDING_BOX_COLOR)
-            if emitter_bbox is not None:
-                _draw_box(rgb, emitter_bbox, _TD_EMITTER_BOX_COLOR)
-            return rgb
-
         def _full_fov_from_frame_state(frame_state):
             if not frame_state:
                 return None
             return min(frame_state["arrays"][0].shape)
 
-        def on_td_t_slider_change(t, frame_state, noise_bbox, emitter_bbox):
-            if not frame_state:
-                return gr.skip()
-            return _render_td_marks(frame_state, t, noise_bbox, emitter_bbox)
-
-        def on_td_frame_click(evt: gr.SelectData, frame_state, size, mode, t,
-                               noise_bbox, emitter_bbox, pr_results, *vals):
-            no_seed = (gr.skip(),) * 6
-            if not frame_state:
-                return gr.skip(), gr.skip(), gr.skip(), "Sample experimental frames first.", *no_seed
-            if size is None or float(size) <= 0:
-                return (gr.skip(), gr.skip(), gr.skip(),
-                        "Enter a positive marked-patch size first.", *no_seed)
+        def _render_td_frame(frame_state, t, square):
             t = max(0, min(int(t), frame_state["T"] - 1))
-            arr = frame_state["arrays"][t]
-            col, row = int(evt.index[0]), int(evt.index[1])
-            H, W = arr.shape
-            bbox = _crop_window_rect(row, col, int(size), int(size), H, W)
-            is_noise_mode = mode.startswith("No-emitter")
-            noise_bbox = bbox if is_noise_mode else noise_bbox
-            emitter_bbox = bbox if not is_noise_mode else emitter_bbox
-            rgb = _render_td_marks(frame_state, t, noise_bbox, emitter_bbox)
+            gray = _normalize_slice(frame_state["arrays"][t], frame_state["vmin"], frame_state["vmax"])
+            rgb = np.stack([gray, gray, gray], axis=-1).copy()
+            if square is not None:
+                # thick enough to stay visible when the frame is shown at ~1/3 screen width
+                _draw_box(rgb, square, _PENDING_BOX_COLOR, thickness=max(2, round(max(gray.shape) / 200)))
+            return rgb
 
-            if noise_bbox is None or emitter_bbox is None:
-                missing = "a bright-emitter region" if noise_bbox is not None else "a no-emitter region"
-                status = f"Marked. Now also mark {missing} to calibrate Background/Noise offset/Signal."
-                return noise_bbox, emitter_bbox, rgb, status, *no_seed
+        def _td_square_at(frame_state, row, col, size):
+            H, W = frame_state["arrays"][0].shape
+            return _crop_window_rect(int(row), int(col), int(size), int(size), H, W)
 
-            # _simulate_one_frame does poisson(canvas + background) - background + offset:
-            # `background` is subtracted back out after sampling, so it only ever contributes
-            # NOISE VARIANCE to the output, never a mean shift; `offset` is the only thing that
-            # sets the actual output baseline. So the no-emitter patch's mean (the real camera
-            # baseline) seeds Noise offset, and its std^2 (the real noise variance) seeds
-            # Background -- not the other way around, which was the original bug: it injected
-            # the raw baseline as if it were noise variance (way too much noise) while leaving
-            # the simulated background sitting at ~0 instead of the real baseline.
-            #
-            # AutoDS3D/root's mu_std_p method: baseline from the single darkest-mean pixel's own
-            # value over every sampled frame; peak from the max over every sampled frame in the
-            # marked emitter box (catches a blinking emitter without needing the exact best frame
-            # to already be the one marked).
-            t_stack = np.stack(frame_state["arrays"])
-            mean, std = app_utils.temporal_noise_baseline(t_stack, noise_bbox)
-            exp_maxv = app_utils.temporal_peak(t_stack, emitter_bbox)
-            variance = std ** 2
-            bg_min, bg_max = max(0.0, 0.7 * variance), 1.3 * variance
-            off_min = off_max = mean
-
-            if pr_results is None:
-                status = (f"Baseline mean={mean:.1f}, std={std:.1f}; emitter peak={exp_maxv:.1f}. "
-                          f"Seeded Background≈{variance:.1f}, Noise offset≈{mean:.1f}. "
-                          f"Load Phase Retrieval Results to also calibrate Signal.")
-                return (noise_bbox, emitter_bbox, rgb, status,
-                        bg_min, bg_max, off_min, off_max, gr.skip(), gr.skip())
-
+        def _td_samples(pr_results, frame_state, square, seed, view, vals):
+            """Image of 4 simulated frames at the picked area, on the crop's fixed scale; raises on bad settings."""
+            cfg = fields_to_config(*vals)
+            param_dict = cfg.generate_training_param_dict(pr_results, _full_fov_from_frame_state(frame_state))
+            r0, r1, c0, c1 = square
+            # seed for repeatable emitters, then restore numpy's global state so a background
+            # Simulate Training Data / training run keeps its own random sequence
+            rng_state = np.random.get_state()
+            np.random.seed(int(seed))
             try:
-                cfg = fields_to_config(*vals)
-                param_dict = cfg.generate_training_param_dict(pr_results, _full_fov_from_frame_state(frame_state))
-                sig_min, sig_max = app_utils.estimate_signal_range(param_dict, mean, exp_maxv)
-                status = (f"Baseline mean={mean:.1f}, std={std:.1f}; emitter peak={exp_maxv:.1f}. "
-                          f"Seeded Background≈{variance:.1f}, Noise offset≈{mean:.1f}, "
-                          f"Signal≈({sig_min:.0f},{sig_max:.0f}) photons.")
+                sims = app_utils.generate_training_frames(param_dict, 4, tile_center=((r0 + r1) / 2.0, (c0 + c1) / 2.0))
+            finally:
+                np.random.set_state(rng_state)
+            return _td_samples_strip(sims, view["hi"])
+
+        def _td_real(frame_state, t, square, view):
+            """The user's data in the square, baseline-subtracted, on the scale fixed when the area was picked."""
+            r0, r1, c0, c1 = square
+            t = max(0, min(int(t), frame_state["T"] - 1))
+            return _td_rgb2x(_td_gray(frame_state["arrays"][t][r0:r1, c0:c1] - view["baseline"], view["hi"]))
+
+        def on_td_sample_frames(path, n_samples):
+            no_slider = gr.update(minimum=0, maximum=1, value=0)
+            if not path or not str(path).strip():
+                return (None, None, None, "Enter an experimental data path (on the server hosting this GUI) first.",
+                        no_slider, None, None)
+            try:
+                sample = app_utils.sample_experimental_frames(str(path).strip(), n_samples)
             except Exception as exc:
-                sig_min = sig_max = gr.skip()
-                status = (f"Baseline mean={mean:.1f}, std={std:.1f}; emitter peak={exp_maxv:.1f}. "
-                          f"Seeded Background/Noise offset, but Signal calibration failed: {exc}")
+                return None, None, None, f"[ERROR] {exc}", no_slider, None, None
+            mid_t = sample["T"] // 2
+            # gr.Slider needs minimum < maximum, so a single sampled frame keeps maximum=1 and is locked
+            t_update = gr.update(minimum=0, maximum=max(sample["T"] - 1, 1), value=mid_t, step=1,
+                                 interactive=sample["T"] > 1)
+            status = (f"Sampled {sample['T']} of {sample['total_pages_in_file']} frame(s) from '{path}'. "
+                      f"Now click an area on the frame.")
+            return sample, None, _render_td_frame(sample, mid_t, None), status, t_update, None, None
 
-            return (noise_bbox, emitter_bbox, rgb, status,
-                    bg_min, bg_max, off_min, off_max, sig_min, sig_max)
-
-        def _build_td_preview_figure(full_arr, vmin, vmax, r0, c0, size, sims):
-            """Sampled frame (with a size x size box at the chosen tile position) + a zoom of
-            that box, a vertical separator, then each simulated sample -- all sharing the same
-            tile position, so the real data at that spot and several independent simulated
-            draws there can be compared side by side."""
-            n_sims = len(sims)
-            n_panels = 2 + n_sims
-            fig = Figure(figsize=(3.2 * n_panels, 5.5), constrained_layout=True)
-            FigureCanvasAgg(fig)
-            gs = fig.add_gridspec(1, n_panels, width_ratios=[2.2, 1.1] + [1.0] * n_sims, wspace=0.15)
-
-            ax_full = fig.add_subplot(gs[0, 0])
-            ax_full.imshow(full_arr, cmap="gray", vmin=vmin, vmax=vmax)
-            ax_full.add_patch(Rectangle((c0, r0), size, size, fill=False, edgecolor="red", linewidth=1.5))
-            ax_full.set_title("Sampled frame")
-            ax_full.axis("off")
-
-            ax_zoom = fig.add_subplot(gs[0, 1])
-            ax_zoom.imshow(full_arr[r0:r0 + size, c0:c0 + size], cmap="gray", vmin=vmin, vmax=vmax)
-            ax_zoom.set_title("Zoom")
-            ax_zoom.axis("off")
-
-            sim_axes = []
-            for i, sim in enumerate(sims):
-                ax = fig.add_subplot(gs[0, 2 + i])
-                ax.imshow(sim, cmap="gray", vmin=vmin, vmax=vmax)
-                ax.set_title(f"Simulated #{i + 1}")
-                ax.axis("off")
-                sim_axes.append(ax)
-
-            fig.canvas.draw()  # resolve final (constrained-layout) axes positions before measuring the separator line
-            sep_x = (ax_zoom.get_position().x1 + sim_axes[0].get_position().x0) / 2.0
-            y0 = min(ax_full.get_position().y0, ax_zoom.get_position().y0)
-            y1 = max(ax_full.get_position().y1, ax_zoom.get_position().y1)
-            fig.add_artist(Line2D([sep_x, sep_x], [y0, y1], transform=fig.transFigure,
-                                   color="black", linewidth=1.2))
-            return fig
-
-        def on_td_update_preview(pr_results, frame_state, t, *vals):
-            if pr_results is None:
-                return None, "Load Phase Retrieval Results first."
+        def on_td_frame_click(evt: gr.SelectData, frame_state, t, pr_results, *vals):
+            n_out = 13
             if not frame_state:
-                return None, "Sample experimental frames first (section 2)."
+                return (gr.skip(),) * (n_out - 1) + ("Sample experimental frames first.",)
+            if pr_results is None:
+                return (gr.skip(),) * (n_out - 1) + ("Load Phase Retrieval results first (section 1).",)
             try:
-                cfg = fields_to_config(*vals)
-                param_dict = cfg.generate_training_param_dict(pr_results, _full_fov_from_frame_state(frame_state))
+                size = int(fields_to_config(*vals).training.canvas_size_px)
             except Exception as exc:
-                return None, f"[ERROR] {exc}"
+                return (gr.skip(),) * (n_out - 1) + (f"[ERROR] {exc}",)
+            square = _td_square_at(frame_state, evt.index[1], evt.index[0], size)
 
-            size = param_dict['H']
-            tc = max(0, min(int(t), frame_state["T"] - 1))
-            full_arr = frame_state["arrays"][tc]
-            H_full, W_full = full_arr.shape
-            if H_full < size or W_full < size:
-                return None, (f"[ERROR] Sampled frame ({H_full}x{W_full}px) is smaller than "
-                              f"the training canvas ({size}px).")
-
-            # One random tile position, shared by the overlay box, the zoom, and every
-            # simulated sample below.
-            max_row_off = (H_full - size) / 2.0
-            max_col_off = (W_full - size) / 2.0
-            tile_row = H_full / 2.0 + (np.random.uniform(-max_row_off, max_row_off) if max_row_off > 0 else 0.0)
-            tile_col = W_full / 2.0 + (np.random.uniform(-max_col_off, max_col_off) if max_col_off > 0 else 0.0)
-            r0 = max(0, min(int(round(tile_row - size / 2)), H_full - size))
-            c0 = max(0, min(int(round(tile_col - size / 2)), W_full - size))
-
+            # baseline = darkest pixel's mean over the sampled frames, its std^2 = noise variance;
+            # peak = 99th-percentile pixel over the sampled frames (the max is dominated by outliers)
+            t_stack = np.stack(frame_state["arrays"])
+            mean, std = app_utils.temporal_noise_baseline(t_stack, square)
+            exp_maxv = app_utils.temporal_peak(t_stack, square, percentile=99)
+            variance = std ** 2
+            bg_min, bg_max = round(max(0.0, 0.7 * variance), 1), round(1.3 * variance, 1)
+            vals = list(vals)
+            for comp, v in [(td_bg_min, bg_min), (td_bg_max, bg_max), (td_noise_off_min, mean), (td_noise_off_max, mean)]:
+                vals[all_fields.index(comp)] = v
+            diag = f"Area baseline {mean:.1f} ± {std:.1f} counts, 99th-percentile pixel {exp_maxv:.1f}."
+            sig_updates = (gr.skip(), gr.skip())
             try:
-                sims = app_utils.generate_training_frames(param_dict, 4, tile_center=(tile_row, tile_col))
+                param_dict = fields_to_config(*vals).generate_training_param_dict(
+                    pr_results, _full_fov_from_frame_state(frame_state))
+                sig_min, sig_max = app_utils.estimate_signal_range(param_dict, mean, exp_maxv)
+                vals[all_fields.index(td_sig_min)], vals[all_fields.index(td_sig_max)] = sig_min, sig_max
+                top = max(20000, 1.5 * sig_max)
+                sig_updates = (gr.update(value=sig_min, maximum=top), gr.update(value=sig_max, maximum=top))
+                diag += f" Set signal {sig_min}–{sig_max} photons, background variance {bg_min}–{bg_max}."
             except Exception as exc:
-                return None, f"[ERROR] {exc}"
+                diag += f" Set background variance {bg_min}–{bg_max}; [ERROR] signal not calibrated: {exc}"
+            bg_top = max(1000, 1.5 * bg_max)
+            seed = int(np.random.randint(0, 2 ** 31 - 1))
+            r0, r1, c0, c1 = square
+            crop = frame_state["arrays"][max(0, min(int(t), frame_state["T"] - 1))][r0:r1, c0:c1] - mean
+            view = {"baseline": mean, "hi": float(np.percentile(np.clip(crop, 0, None), 99.9)) or 1.0, "diag": diag}
+            real_img = _td_real(frame_state, t, square, view)
+            try:
+                samples = _td_samples(pr_results, frame_state, square, seed, view, vals)
+            except Exception as exc:
+                samples, diag = gr.skip(), f"{diag} [ERROR] {exc}"
+            view["diag"] = diag
+            return (square, seed, view, _render_td_frame(frame_state, t, square), real_img, samples,
+                    *sig_updates, gr.update(value=bg_min, maximum=bg_top), gr.update(value=bg_max, maximum=bg_top),
+                    mean, mean, diag)
 
-            # Simulated frames are baseline-subtracted (see _add_camera_noise); debias the real
-            # frame the same way so both panel groups share a meaningful contrast scale.
-            baseline = app_utils.calibrated_baseline_estimate(param_dict)
-            full_arr_disp = app_utils.subtract_calibrated_background(full_arr, param_dict)
-            fig = _build_td_preview_figure(full_arr_disp, frame_state["vmin"] - baseline,
-                                            frame_state["vmax"] - baseline, r0, c0, size, sims)
-            return fig, f"Preview updated -- tile center (row={tile_row:.0f}, col={tile_col:.0f})."
+        def on_td_refresh(pr_results, frame_state, square, seed, view, *vals):
+            """Re-renders only the 4 samples (same emitters) after a slider change."""
+            if pr_results is None or not frame_state or square is None:
+                return gr.skip(), gr.skip()
+            try:
+                return _td_samples(pr_results, frame_state, square, seed, view, vals), view["diag"]
+            except Exception as exc:
+                return gr.skip(), f"[ERROR] {exc}"
 
         def on_td_simulate(pr_results, out_dir, n_ims, frame_state, *vals):
             # also blocks against a concurrent Run-tab phase retrieval — see the matching guard
@@ -2872,27 +2827,48 @@ def build_demo() -> gr.Blocks:
         )
         td_sample_btn.click(
             fn=on_td_sample_frames, inputs=[td_exp_data_file, td_subsample_n],
-            outputs=[td_frame_state, td_noise_bbox_state, td_emitter_bbox_state,
-                     td_frame_image, td_sample_status, td_t_slider],
-        )
-        td_t_slider.change(
-            fn=on_td_t_slider_change,
-            inputs=[td_t_slider, td_frame_state, td_noise_bbox_state, td_emitter_bbox_state],
-            outputs=[td_frame_image],
+            outputs=[td_frame_state, td_square_state, td_frame_image, td_sample_status, td_t_slider,
+                     td_real_image, td_samples_image],
         )
         td_frame_image.select(
-            fn=on_td_frame_click,
-            inputs=[td_frame_state, td_mark_size, td_mark_mode,
-                    td_t_slider,
-                    td_noise_bbox_state, td_emitter_bbox_state, td_pr_results_state] + all_fields,
-            outputs=[td_noise_bbox_state, td_emitter_bbox_state, td_frame_image, td_noise_status,
-                     td_bg_min, td_bg_max, td_noise_off_min, td_noise_off_max, td_sig_min, td_sig_max],
+            fn=on_td_frame_click, inputs=[td_frame_state, td_t_slider, td_pr_results_state] + all_fields,
+            outputs=[td_square_state, td_seed_state, td_view_state, td_frame_image, td_real_image, td_samples_image,
+                     td_sig_min, td_sig_max, td_bg_min, td_bg_max, td_noise_off_min, td_noise_off_max,
+                     td_diag_status],
         )
-        td_update_preview_btn.click(
-            fn=on_td_update_preview,
-            inputs=[td_pr_results_state, td_frame_state, td_t_slider] + all_fields,
-            outputs=[td_preview_plot, td_preview_status],
+        td_refresh_args = dict(
+            fn=on_td_refresh,
+            inputs=[td_pr_results_state, td_frame_state, td_square_state, td_seed_state, td_view_state] + all_fields,
+            outputs=[td_samples_image, td_diag_status],
         )
+
+        def on_td_t_change(t, frame_state, square, view):
+            if not frame_state:
+                return gr.skip(), gr.skip()
+            real = _td_real(frame_state, t, square, view) if square is not None else gr.skip()
+            return _render_td_frame(frame_state, t, square), real
+
+        def on_td_canvas_change(frame_state, square, t):
+            # the picked square is one training frame; a new canvas size needs a new pick
+            if not frame_state or square is None:
+                return (gr.skip(),) * 5
+            return (None, _render_td_frame(frame_state, t, None), None, None,
+                    "Training-frame size changed: click an area on the frame again.")
+
+        td_canvas_size.change(fn=on_td_canvas_change, inputs=[td_frame_state, td_square_state, td_t_slider],
+                              outputs=[td_square_state, td_frame_image, td_real_image, td_samples_image, td_diag_status])
+        td_t_slider.release(fn=on_td_t_change, inputs=[td_t_slider, td_frame_state, td_square_state, td_view_state],
+                            outputs=[td_frame_image, td_real_image])
+        # keep min <= max: only a min moved above its max, or a max moved below its min, drags the other along
+        def _td_min_released(lo_val, hi_val):
+            return lo_val if lo_val > hi_val else gr.skip()
+
+        def _td_max_released(lo_val, hi_val):
+            return hi_val if hi_val < lo_val else gr.skip()
+
+        for lo, hi in [(td_sig_min, td_sig_max), (td_bg_min, td_bg_max), (td_density_min, td_density_max), (td_zmin, td_zmax)]:
+            lo.release(fn=_td_min_released, inputs=[lo, hi], outputs=[hi]).then(**td_refresh_args)
+            hi.release(fn=_td_max_released, inputs=[lo, hi], outputs=[lo]).then(**td_refresh_args)
         td_simulate_btn.click(
             fn=on_td_simulate,
             inputs=[td_pr_results_state, td_out_dir, td_n_ims, td_frame_state] + all_fields,

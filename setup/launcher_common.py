@@ -152,6 +152,16 @@ class LogWindow:
             except ProcessLookupError:
                 pass
 
+    def reset(self):
+        """Clears the log and per-run state before running again in the same window."""
+        self.stopped_by_user = False
+        self._overwrite = False
+        self._recent = ""
+        self._watchers = []
+        self.text.configure(state="normal")
+        self.text.delete("1.0", "end")
+        self.text.configure(state="disabled")
+
     def is_running(self) -> bool:
         return self.proc is not None and self.proc.poll() is None
 
