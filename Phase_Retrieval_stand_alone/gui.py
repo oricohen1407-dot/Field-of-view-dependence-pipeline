@@ -541,13 +541,40 @@ def _fmt_hms(seconds: float) -> str:
     return f"{h:02d}:{m:02d}:{s:02d}"
 
 
+_TR_INK, _TR_MUTED, _TR_GRID = "#1f2937", "#6b7280", "#e5e7eb"
+_TR_TRAIN, _TR_VAL, _TR_LR, _TR_GT = "#2563eb", "#ea580c", "#7c3aed", "#22c55e"
+
+
+def _style_train_axis(ax, title, xlabel=None, ylabel=None):
+    ax.set_title(title, loc="left", fontsize=11, fontweight="bold", color=_TR_INK)
+    if xlabel:
+        ax.set_xlabel(xlabel, fontsize=9, color=_TR_MUTED)
+    if ylabel:
+        ax.set_ylabel(ylabel, fontsize=9, color=_TR_MUTED)
+    for side in ("top", "right"):
+        ax.spines[side].set_visible(False)
+    for side in ("left", "bottom"):
+        ax.spines[side].set_color("#9ca3af")
+    ax.tick_params(colors=_TR_MUTED, labelsize=8)
+    ax.grid(axis="y", color=_TR_GRID, linewidth=0.8)
+    ax.set_axisbelow(True)
+
+
+def _train_yscale(ax, values):
+    """Log scale only when the values span >20x; plain numbers otherwise (no 2.2x10^3-style ticks)."""
+    from matplotlib.ticker import FuncFormatter
+    v = [x for x in values if x is not None and np.isfinite(x) and x > 0]
+    if v and max(v) / min(v) > 20:
+        ax.set_yscale("log")
+        return "log scale"
+    ax.yaxis.set_major_formatter(FuncFormatter(lambda y, _: f"{y:.4g}"))
+    return None
+
+
 def _build_train_live_figure(live_box: dict):
-    """Build the Train Model tab's live monitor from app_utils._make_post_epoch_fn's latest
-    snapshot: train/val loss curves + LR on top, epoch/ETA/early-stopping status as text, and a
-    fixed validation tile's predicted-vs-ground-truth max-projection (+ Jaccard/RMSE, if the
-    best-effort Volume2XYZ decode succeeded) on the bottom. Same object-oriented Figure +
-    FigureCanvasAgg convention as _build_live_figure (no bare pyplot — this runs on the GUI
-    polling thread while the training worker thread runs concurrently)."""
+    """Train Model live monitor: loss, learning rate and progress on top; the current epoch's
+    validation frame (network input, its output, and the ground truth) below."""
+    from matplotlib.ticker import MaxNLocator
     train_hist = live_box.get('train_loss_history')
     if train_hist is None:
         return None
@@ -556,76 +583,88 @@ def _build_train_live_figure(live_box: dict):
     epoch = live_box.get('epoch', 0)
     total_epochs = live_box.get('total_epochs', 0)
     best_metric = live_box.get('best_metric')
-    epochs_without_improvement = live_box.get('epochs_without_improvement', 0)
+    no_improve = live_box.get('epochs_without_improvement', 0)
+    early_stop = live_box.get('early_stopping_patience')
 
-    fig = Figure(figsize=(11, 7), constrained_layout=True)
+    fig = Figure(figsize=(12, 8), constrained_layout=True, facecolor="white")
     FigureCanvasAgg(fig)
-    subfig_top, subfig_bottom = fig.subfigures(2, 1, height_ratios=[1, 1.3])
+    top, bottom = fig.subfigures(2, 1, height_ratios=[1, 1.25], hspace=0.04)
+    gs = top.add_gridspec(1, 4, width_ratios=[2.2, 1.3, 0.05, 1.2])
+    ax_loss, ax_lr, ax_info = top.add_subplot(gs[0, 0]), top.add_subplot(gs[0, 1]), top.add_subplot(gs[0, 3])
 
-    ax_loss, ax_lr, ax_info = subfig_top.subplots(1, 3)
     x = list(range(1, len(train_hist) + 1))
-    ax_loss.plot(x, train_hist, label="train")
-    ax_loss.plot(x, test_hist, label="val")
-    if best_metric is not None and test_hist:
-        best_epoch = int(np.argmin(test_hist)) + 1
-        ax_loss.axvline(best_epoch, color="gray", linestyle="--", linewidth=1)
-    ax_loss.set_yscale("log")
-    ax_loss.set_xlabel("epoch")
-    cur_test = test_hist[-1] if test_hist else float('nan')
-    ax_loss.set_title(f"best={best_metric:.4g} | current={cur_test:.4g}" if best_metric is not None
-                       else f"current={cur_test:.4g}", fontsize=9)
-    ax_loss.legend(fontsize=8)
+    ax_loss.plot(x, train_hist, color=_TR_TRAIN, linewidth=2, label="Training")
+    if test_hist:
+        ax_loss.plot(x[:len(test_hist)], test_hist, color=_TR_VAL, linewidth=2, label="Validation")
+        best_i = int(np.argmin(test_hist))
+        ax_loss.axvline(best_i + 1, color=_TR_MUTED, linestyle="--", linewidth=1)
+        ax_loss.plot(best_i + 1, test_hist[best_i], "o", color=_TR_VAL, markersize=7,
+                     markeredgecolor="white", markeredgewidth=1.5, label=f"Best validation (epoch {best_i + 1})")
+    scale = _train_yscale(ax_loss, list(train_hist) + list(test_hist))
+    ax_loss.xaxis.set_major_locator(MaxNLocator(integer=True))
+    _style_train_axis(ax_loss, "Loss", "Epoch", f"Loss ({scale})" if scale else "Loss")
+    ax_loss.legend(fontsize=8, frameon=False, loc="best")
 
-    ax_lr.plot(x, lr_hist, color="tab:purple", drawstyle="steps-post")
-    ax_lr.set_yscale("log")
-    ax_lr.set_xlabel("epoch")
-    ax_lr.set_title(f"lr={lr_hist[-1]:.2g}" if lr_hist else "lr", fontsize=9)
+    ax_lr.plot(x[:len(lr_hist)], lr_hist, color=_TR_LR, linewidth=2, drawstyle="steps-post")
+    scale = _train_yscale(ax_lr, lr_hist)
+    ax_lr.xaxis.set_major_locator(MaxNLocator(integer=True))
+    _style_train_axis(ax_lr, "Learning rate", "Epoch", f"Learning rate ({scale})" if scale else "Learning rate")
 
     ax_info.axis("off")
-    early_stop = live_box.get('early_stopping_patience')
-    info_lines = [
-        f"epoch {epoch} / {total_epochs}",
-        f"elapsed {_fmt_hms(live_box.get('elapsed_s', 0))}",
-        f"ETA {_fmt_hms(live_box.get('eta_s', 0))}",
-    ]
-    if early_stop:
-        info_lines.append(f"no improvement: {epochs_without_improvement} / {early_stop}")
-    else:
-        info_lines.append(f"no improvement: {epochs_without_improvement}")
-    ax_info.text(0.0, 0.5, "\n".join(info_lines), fontsize=10, va="center", family="monospace")
+    ax_info.set_title("Progress", loc="left", fontsize=11, fontweight="bold", color=_TR_INK)
+    frac = min(1.0, epoch / total_epochs) if total_epochs else 0.0
+    ax_info.add_patch(Rectangle((0, 0.86), 1.0, 0.07, transform=ax_info.transAxes, color=_TR_GRID, clip_on=False))
+    ax_info.add_patch(Rectangle((0, 0.86), frac, 0.07, transform=ax_info.transAxes, color=_TR_TRAIN, clip_on=False))
+    rows = [("Epoch", f"{epoch} / {total_epochs}"),
+            ("Elapsed", _fmt_hms(live_box.get('elapsed_s', 0))),
+            ("Remaining", _fmt_hms(live_box.get('eta_s', 0))),
+            ("Current validation loss", f"{test_hist[-1]:.4g}" if test_hist else "–"),
+            ("Best validation loss", f"{best_metric:.4g}" if best_metric is not None else "–"),
+            ("Epochs without improvement", f"{no_improve} / {early_stop}" if early_stop else f"{no_improve}")]
+    for k, (label, value) in enumerate(rows):
+        yk = 0.72 - k * 0.13
+        ax_info.text(0, yk, label, fontsize=9, color=_TR_MUTED, transform=ax_info.transAxes, va="center")
+        ax_info.text(1, yk, value, fontsize=10, color=_TR_INK, fontweight="bold", ha="right",
+                     transform=ax_info.transAxes, va="center")
 
-    ax_pred, ax_tgt = subfig_bottom.subplots(1, 2)
+    ax_in, ax_pred, ax_tgt = bottom.subplots(1, 3)
+    inp = live_box.get('input_frame')
     pred_proj = live_box.get('pred_proj')
     target_proj = live_box.get('target_proj')
+    gt_xy = live_box.get('gt_xy_proj')
+    if inp is not None:
+        lo, hi = np.percentile(inp, [1, 99.8])
+        ax_in.imshow(inp, cmap="gray", vmin=lo, vmax=hi if hi > lo else lo + 1)
     if pred_proj is not None and target_proj is not None:
-        # shared scale so a weak, diffuse prediction isn't stretched to look as bright as the target
+        # one scale for both, so a weak, diffuse prediction isn't stretched to look like the target
         vmax = max(float(pred_proj.max()), float(target_proj.max())) or 1.0
-        gt_xy = live_box.get('gt_xy_proj')
         for ax, img in ((ax_pred, pred_proj), (ax_tgt, target_proj)):
-            ax.imshow(img, cmap="gray", vmin=0.0, vmax=vmax)
+            ax.imshow(img, cmap="magma", vmin=0.0, vmax=vmax)
             if gt_xy is not None and len(gt_xy):
-                ax.scatter(gt_xy[:, 0], gt_xy[:, 1], s=40, facecolors="none", edgecolors="red",
-                           linewidths=0.8, label="GT emitter")
+                ax.scatter(gt_xy[:, 0], gt_xy[:, 1], s=60, facecolors="none", edgecolors=_TR_GT,
+                           linewidths=1.2, label="True emitter position")
             ax.set_xlim(-0.5, img.shape[1] - 0.5)
             ax.set_ylim(img.shape[0] - 0.5, -0.5)
         if gt_xy is not None and len(gt_xy):
-            ax_tgt.legend(fontsize=7, loc="upper right")
-    ax_pred.set_title(f"predicted * loss Gaussian (max-z, epoch {live_box.get('viz_epoch', '?')})", fontsize=9)
-    ax_tgt.set_title("ground truth * loss Gaussian (max-z)", fontsize=9)
-    ax_pred.set_xticks([]); ax_pred.set_yticks([])
-    ax_tgt.set_xticks([]); ax_tgt.set_yticks([])
+            ax_tgt.legend(fontsize=8, loc="lower right", frameon=True, framealpha=0.85)
+    for ax, title in ((ax_in, "Network input: simulated frame"),
+                      (ax_pred, "Network output (max over z)"),
+                      (ax_tgt, "Ground truth (max over z)")):
+        ax.set_title(title, loc="left", fontsize=11, fontweight="bold", color=_TR_INK)
+        ax.set_xticks([]); ax.set_yticks([])
+        for spine in ax.spines.values():
+            spine.set_color("#d1d5db")
 
+    head = f"Validation frame {live_box.get('viz_frame_name', '')}, epoch {live_box.get('viz_epoch', epoch)}"
     jacc = live_box.get('sample_jaccard')
     if jacc is not None:
-        rmse_xy = live_box.get('sample_rmse_xy')
-        rmse_z = live_box.get('sample_rmse_z')
-        parts = [f"jaccard={jacc:.2f}"]
-        if rmse_xy is not None:
-            parts.append(f"RMSE_xy={rmse_xy * 1000:.1f}nm")
-        if rmse_z is not None:
-            parts.append(f"RMSE_z={rmse_z * 1000:.1f}nm")
-        subfig_bottom.suptitle(" | ".join(parts), fontsize=9)
-
+        parts = [f"Jaccard {jacc:.2f}"]
+        if live_box.get('sample_rmse_xy') is not None:
+            parts.append(f"lateral RMSE {live_box['sample_rmse_xy'] * 1000:.0f} nm")
+        if live_box.get('sample_rmse_z') is not None:
+            parts.append(f"axial RMSE {live_box['sample_rmse_z'] * 1000:.0f} nm")
+        head += "   ·   " + ",  ".join(parts)
+    bottom.suptitle(head, fontsize=10, color=_TR_MUTED, x=0.01, ha="left")
     return fig
 
 
@@ -1597,7 +1636,8 @@ def build_demo() -> gr.Blocks:
                         train_numpy_seed = gr.Number(label="NumPy seed", value=defaults[74], precision=0)
                         train_torch_seed = gr.Number(label="Torch seed", value=defaults[75], precision=0)
                     with gr.Row(equal_height=True):
-                        train_sample_viz_every = gr.Number(label="Sample-viz cadence (epochs)", value=defaults[76], precision=0)
+                        train_sample_viz_every = gr.Number(label="Sample-viz cadence (epochs)", value=defaults[76], precision=0,
+                                                           visible=False)  # the live sample now updates every epoch
                         train_viz_threshold = gr.Number(label="Viz decode threshold", value=defaults[77])
 
                 with gr.Row(equal_height=True):

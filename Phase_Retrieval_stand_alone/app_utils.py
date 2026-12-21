@@ -1696,11 +1696,10 @@ def _kde_blur(vol, kernel):
 
 def _make_post_epoch_fn(live_box, validate_ds, param_dict, t0, sample_viz_every_epochs, loss_fn):
     """Builds the per-epoch callback passed as Trainer.fit(post_epoch_fn=...). Tracks loss/LR
-    history and, every sample_viz_every_epochs epochs (or on a new best), renders a fixed
-    validation tile's predicted-vs-ground-truth max-projection, after the loss's own Gaussian
-    KDE blur, i.e. exactly what the MSE compares (+ a best-effort Jaccard/RMSE
-    readout) into live_box for the GUI's live monitor. Never raises -- a failure here must not
-    interrupt training."""
+    history and, every epoch, renders the next validation frame's input and its predicted vs
+    ground-truth max-projection after the loss's Gaussian blur, i.e. what the MSE compares
+    (+ a best-effort Jaccard/RMSE readout), into live_box for the GUI's live monitor.
+    sample_viz_every_epochs is unused (kept for config compatibility). Never raises."""
     device = param_dict['device']
     train_loss_history, test_loss_history, lr_history = [], [], []
 
@@ -1708,10 +1707,6 @@ def _make_post_epoch_fn(live_box, validate_ds, param_dict, t0, sample_viz_every_
     # back to a train-partition sample when the validation split is empty) -- this function's
     # own docstring promises "never raises", so guard again rather than rely solely on the
     # caller getting that right.
-    if len(validate_ds) > 0:
-        viz_x, viz_y = validate_ds[0]
-    else:
-        viz_x = viz_y = None
     volume2xyz = None
     try:
         volume2xyz = Volume2XYZ(params={
@@ -1738,8 +1733,15 @@ def _make_post_epoch_fn(live_box, validate_ds, param_dict, t0, sample_viz_every_
         avg_epoch_s = snapshot['elapsed_s'] / max(epoch, 1)
         snapshot['eta_s'] = avg_epoch_s * max(total_epochs - epoch, 0)
 
-        if viz_x is not None and (is_best or (sample_viz_every_epochs > 0 and epoch % sample_viz_every_epochs == 0)):
+        # a different validation frame every epoch (cycling), so the panel follows training
+        if len(validate_ds) > 0:
             try:
+                idx = (epoch - 1) % len(validate_ds)
+                viz_x, viz_y = validate_ds[idx]
+                frame_id = validate_ds.list_IDs[idx]
+                gt_ids = np.asarray(validate_ds.labels[frame_id][0])
+                snapshot['input_frame'] = viz_x[0]
+                snapshot['viz_frame_name'] = frame_id
                 model.eval()
                 with torch.no_grad():
                     x_t = torch.from_numpy(viz_x).unsqueeze(0).to(device)
@@ -1751,13 +1753,12 @@ def _make_post_epoch_fn(live_box, validate_ds, param_dict, t0, sample_viz_every_
                 snapshot['target_proj'] = target_kde[0].max(dim=0).values.cpu().numpy()
                 # conv3d has no xy padding, so the blurred volume is cropped by this much per side
                 xy_crop = (loss_fn.kernel.size(-1) - 1) // 2
-                gt_ids = np.asarray(param_dict['_viz_xyz_ids'])
                 snapshot['gt_xy_proj'] = (gt_ids[:, :2] - xy_crop) if len(gt_ids) else np.zeros((0, 2))
                 snapshot['viz_epoch'] = epoch
 
                 if volume2xyz is not None:
                     xyz_rec, _ = volume2xyz(pred)
-                    xyz_ids = np.asarray(param_dict['_viz_xyz_ids'])
+                    xyz_ids = gt_ids
                     WW, HH = param_dict['WW'], param_dict['HH']
                     x_gt = (xyz_ids[:, 0] - (WW - 1) / 2) * param_dict['vs_xy']
                     y_gt = (xyz_ids[:, 1] - (HH - 1) / 2) * param_dict['vs_xy']
@@ -1969,16 +1970,8 @@ def train_model(param_dict: dict, training_dict: dict, live_box: dict = None, st
         note='resume-capable checkpoint',
     )
 
-    # cache one validation tile's GT voxel-index positions for the debug panel's Jaccard readout
-    # -- fall back to a train-partition sample when the validation split is empty, and use the
-    # matching DATASET object too (previously only viz_id had this fallback; _make_post_epoch_fn
-    # was always handed validate_ds, which would itself be empty and crash on validate_ds[0]).
-    param_dict = dict(param_dict)
-    if partition['validate']:
-        viz_id, viz_ds = partition['validate'][0], validate_ds
-    else:
-        viz_id, viz_ds = partition['train'][0], train_ds
-    param_dict['_viz_xyz_ids'] = labels[viz_id][0]
+    # frames for the live monitor's sample panel; train frames if there is no validation split
+    viz_ds = validate_ds if partition['validate'] else train_ds
 
     t0 = time.time()
     post_epoch_fn = _make_post_epoch_fn(
