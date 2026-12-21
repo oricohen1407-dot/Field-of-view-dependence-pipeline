@@ -1496,21 +1496,23 @@ def generate_training_frames(param_dict: dict, n: int, tile_center=None) -> list
 
 def generate_training_data(param_dict: dict, out_dir: str, n_ims: int, stop_event=None) -> None:
     """Generates n_ims simulated training frames + ground truth into out_dir/{x/, y.pickle,
-    param.pickle}, mirroring the root pipeline's training_data_func output format. Unlike root
-    (which unconditionally deletes out_dir first), this never deletes a pre-existing folder --
-    an interactive GUI where the user can type an arbitrary path must not silently wipe it.
-    A rerun into a non-empty out_dir continues frame numbering after the highest existing
-    index and merges into the existing y.pickle, rather than restarting at 0 and silently
-    overwriting/orphaning earlier frames and their labels."""
+    param.pickle}. Starts clean: deletes this function's own earlier outputs (numbered frames in
+    x/, y.pickle, param.pickle, the training memmap cache) but nothing else in out_dir."""
     x_dir = os.path.join(out_dir, "x")
     os.makedirs(x_dir, exist_ok=True)
     y_pickle_path = os.path.join(out_dir, "y.pickle")
-
-    existing_indices = [
-        int(os.path.splitext(f)[0]) for f in os.listdir(x_dir)
-        if os.path.splitext(f)[1].lower() in ('.tif', '.tiff') and os.path.splitext(f)[0].isdigit()
-    ]
-    start_i = max(existing_indices) + 1 if existing_indices else 0
+    removed = 0
+    for f in os.listdir(x_dir):
+        stem, ext = os.path.splitext(f)
+        if ext.lower() in ('.tif', '.tiff') and stem.isdigit():
+            os.remove(os.path.join(x_dir, f))
+            removed += 1
+    for f in ("y.pickle", "param.pickle", "x_memmap.dat", "x_ids.npy"):
+        if os.path.isfile(os.path.join(out_dir, f)):
+            os.remove(os.path.join(out_dir, f))
+    if removed:
+        print(f"[TD] cleared {removed} frame(s) from an earlier run in {x_dir}")
+    start_i = 0
 
     H, W = param_dict['H'], param_dict['W']
     new_metadata = {
@@ -1522,31 +1524,7 @@ def generate_training_data(param_dict: dict, out_dir: str, n_ims: int, stop_even
         'camera_size_px': (H, W),
     }
 
-    if existing_indices and os.path.isfile(y_pickle_path):
-        with open(y_pickle_path, "rb") as f:
-            labels_dict = pickle.load(f)
-        # Earlier frames' xyz_ids/blob3d were computed under whatever settings produced THIS
-        # metadata -- silently overwriting it with the current run's settings would desync
-        # those labels from the volume they actually describe (and a differing camera_size_px
-        # means the earlier frames are even a different pixel size than the new ones). Refuse
-        # rather than silently corrupt; the user can pick a fresh output folder instead.
-        existing_metadata = {k: labels_dict.get(k) for k in new_metadata}
-        if existing_metadata != new_metadata:
-            raise ValueError(
-                f"{out_dir} already has {len(existing_indices)} frame(s) generated with "
-                f"different settings than the current configuration -- appending here would "
-                f"desync their ground truth.\n  existing: {existing_metadata}\n  current:  {new_metadata}\n"
-                f"Use a different output folder, or regenerate this one from scratch."
-            )
-        print(f"[TD] {x_dir} already has {len(existing_indices)} frame(s) with matching settings -- "
-              f"appending new frames starting at {start_i:05d}.tif.")
-    elif existing_indices:
-        labels_dict = {}
-        print(f"[TD] WARNING: {x_dir} has {len(existing_indices)} existing frame(s) but no "
-              f"y.pickle was found -- their ground truth is not recoverable. New frames will "
-              f"still be appended starting at {start_i:05d}.tif with their own labels.")
-    else:
-        labels_dict = {}
+    labels_dict = {}
 
     model = ImModelTraining(param_dict)
     sampling = Sampling(param_dict)
@@ -1570,8 +1548,7 @@ def generate_training_data(param_dict: dict, out_dir: str, n_ims: int, stop_even
         pickle.dump(labels_dict, f, protocol=pickle.HIGHEST_PROTOCOL)
     with open(os.path.join(out_dir, "param.pickle"), "wb") as f:
         pickle.dump(param_dict, f, protocol=pickle.HIGHEST_PROTOCOL)
-    print(f"[TD] done. wrote {written} frames to {out_dir} "
-          f"(index {start_i:05d}-{start_i + max(written, 1) - 1:05d}).")
+    print(f"[TD] done. wrote {written} frames to {out_dir}.")
 
 
 # ============================================================

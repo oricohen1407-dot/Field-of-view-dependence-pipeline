@@ -1554,23 +1554,22 @@ def build_demo() -> gr.Blocks:
 
                 _stage_nav(2)
 
-            with gr.Tab("Train Model", id="train"):
-                gr.Markdown("### 1. Load Training Data")
-                with gr.Row(equal_height=True):
-                    train_load_td_btn = gr.Button("Load Training Data")
-                    train_td_status = gr.Textbox(
-                        show_label=False, interactive=False,
-                        placeholder="Click to load x/, y.pickle, param.pickle from the training-data folder below.",
-                    )
+            with gr.Tab("Train Model", id="train") as train_tab:
+                gr.Markdown("### 1. Training Data\n"
+                            "The training data from the previous step loads automatically when this tab opens.")
+                train_td_status = gr.Textbox(show_label=False, interactive=False)
                 train_td_meta_state = gr.State(None)
+                with gr.Accordion("Load training data from a different folder (optional)", open=False):
+                    with gr.Row(equal_height=True):
+                        train_data_dir = gr.Textbox(
+                            label="Training data folder (holds x/, y.pickle, param.pickle)",
+                            value=defaults[63] or str(PROJECT_DIR / "training_data"), scale=4,
+                        )
+                        train_load_td_btn = gr.Button("Load from this folder", scale=1)
 
                 gr.Markdown("### 2. Configure")
                 with gr.Group(elem_classes=["critical-config"]):
                     with gr.Row(equal_height=True):
-                        train_data_dir = gr.Textbox(
-                            label="Training data folder",
-                            value=defaults[63] or str(PROJECT_DIR / "training_data"),
-                        )
                         train_ckpt_dir = gr.Textbox(
                             label="Checkpoint output folder",
                             value=defaults[64] or str(PROJECT_DIR / "training_results"),
@@ -2811,6 +2810,8 @@ def build_demo() -> gr.Blocks:
                       outputs=[td_pr_editing, td_pr_override_btn, td_pr_overrides, td_pr_mtime] + td_pr_outs)
         for btn, j in stage_nav:
             ev = btn.click(fn=lambda j=j: gr.Tabs(selected=stage_ids[j]), outputs=main_tabs)
+            if stage_ids[j] == "train":
+                ev.then(fn=on_train_load_td, inputs=[train_data_dir], outputs=[train_td_meta_state, train_td_status])
             if stage_ids[j] == "training_data":
                 ev.then(fn=on_td_tab_select, inputs=[td_mask_override, td_pr_overrides, td_pr_mtime],
                         outputs=[td_pr_editing, td_pr_override_btn, td_pr_overrides, td_pr_mtime] + td_pr_outs)
@@ -2880,6 +2881,7 @@ def build_demo() -> gr.Blocks:
         # editable Textbox the user can override by hand at any time.
         td_out_dir.change(fn=lambda v: v, inputs=[td_out_dir], outputs=[train_data_dir])
         train_load_td_btn.click(fn=on_train_load_td, inputs=[train_data_dir], outputs=[train_td_meta_state, train_td_status])
+        train_tab.select(fn=on_train_load_td, inputs=[train_data_dir], outputs=[train_td_meta_state, train_td_status])
         train_start_btn.click(
             fn=on_train_start, inputs=[train_td_meta_state] + all_fields,
             outputs=[train_log_out, train_live_plot, train_summary, train_start_btn, train_stop_btn],
