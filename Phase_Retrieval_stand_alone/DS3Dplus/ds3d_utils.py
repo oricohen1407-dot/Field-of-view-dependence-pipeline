@@ -2243,7 +2243,7 @@ class LON(nn.Module):
 
         # Ori's edit 09/12/2025 for tile depending training
         super(LON, self).__init__()
-        C = 64
+        C = 128  # matches the root project's network width
         self.us_factor = us_factor
 
         in_ch = 3  # image + X + Y

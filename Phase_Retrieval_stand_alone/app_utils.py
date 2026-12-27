@@ -1405,6 +1405,28 @@ def estimate_signal_range(param_dict: dict, baseline_mu: float, exp_maxv: float,
     return round(0.5 * p), round(1.1 * p)
 
 
+def set_tile_axis(model, param_dict, tile_center):
+    """Points the PSF model at the calibrated on-axis bead for a canvas centred at tile_center
+    (sensor [row, col]): psf_patch_clean measures an emitter's off-axis distance as its
+    canvas-centred position minus (centralBeadCoordinates_pixel - canvas/2)."""
+    H, W = param_dict['H'], param_dict['W']
+    ax_row, ax_col = param_dict['onaxis_sensor_px']
+    model.centralBeadCoordinates_pixel = [ax_row - tile_center[0] + H / 2.0, ax_col - tile_center[1] + W / 2.0]
+
+
+def paste_psf(canvas, patch, r, c):
+    """Adds patch centred at canvas pixel (r, c), clipped at the edges."""
+    H, W = canvas.shape
+    ph, pw = patch.shape
+    pr_lo, pc_lo = ph // 2, pw // 2
+    rr0, rr1 = max(0, r - pr_lo), min(H, r + (ph - pr_lo))
+    cc0, cc1 = max(0, c - pc_lo), min(W, c + (pw - pc_lo))
+    if rr0 >= rr1 or cc0 >= cc1:
+        return
+    pr0, pc0 = rr0 - (r - pr_lo), cc0 - (c - pc_lo)
+    canvas[rr0:rr1, cc0:cc1] += patch[pr0:pr0 + (rr1 - rr0), pc0:pc0 + (cc1 - cc0)]
+
+
 def _simulate_one_frame(model, sampling, param_dict, tile_center=None):
     """One simulated training frame: random emitters -> pasted clean PSF patches -> Poisson
     shot noise + dark offset -> bit-depth clip. Ported from the root pipeline's
@@ -1429,9 +1451,9 @@ def _simulate_one_frame(model, sampling, param_dict, tile_center=None):
         tile_row, tile_col = tile_center
     else:
         max_offset_px = (param_dict['full_fov_px'] - H) / 2.0
-        tile_row = H / 2.0 + (np.random.uniform(-max_offset_px, max_offset_px) if max_offset_px > 0 else 0.0)
-        tile_col = W / 2.0 + (np.random.uniform(-max_offset_px, max_offset_px) if max_offset_px > 0 else 0.0)
-    model.centralBeadCoordinates_pixel = [tile_row, tile_col]
+        tile_row = param_dict['full_fov_px'] / 2.0 + (np.random.uniform(-max_offset_px, max_offset_px) if max_offset_px > 0 else 0.0)
+        tile_col = param_dict['full_fov_px'] / 2.0 + (np.random.uniform(-max_offset_px, max_offset_px) if max_offset_px > 0 else 0.0)
+    set_tile_axis(model, param_dict, (tile_row, tile_col))
 
     nfp_training_um = param_dict['nfp_training_um']
     for k in range(xyzps.shape[0]):
@@ -1444,23 +1466,10 @@ def _simulate_one_frame(model, sampling, param_dict, tile_center=None):
         # independently of this shifted render-only copy.
         xyzp_render = xyzps[k].copy()
         xyzp_render[2] -= nfp_training_um
-        patch = model.psf_patch_clean(xyzp_render.astype(np.float32))
-        ph, pw = patch.shape
-        # ph//2 elements before the center row, ph-ph//2 at/after it -- NOT symmetric ("+1")
-        # for an even ph. The old `rr1 = r + pr + 1` assumed an odd patch size (true 121x121
-        # default); for an even canvas_size_px (e.g. 122) psf_patch_clean's crop is even-sized
-        # too, and that "+1" overshoots the patch by one row/col in EVERY placement (not just
-        # near edges), so numpy silently truncates the source slice and the +=  shapes mismatch.
-        pr_lo, pc_lo = ph // 2, pw // 2
-        rr0, rr1 = max(0, r - pr_lo), min(H, r + (ph - pr_lo))
-        cc0, cc1 = max(0, c - pc_lo), min(W, c + (pw - pc_lo))
-        if rr0 >= rr1 or cc0 >= cc1:
-            continue
-        pr0, pc0 = rr0 - (r - pr_lo), cc0 - (c - pc_lo)
-        canvas[rr0:rr1, cc0:cc1] += patch[pr0:pr0 + (rr1 - rr0), pc0:pc0 + (cc1 - cc0)]
+        paste_psf(canvas, model.psf_patch_clean(xyzp_render.astype(np.float32)), r, c)
 
     im = _add_camera_noise(canvas, param_dict)
-    return im, xyz_ids, blob3d
+    return im, xyz_ids, blob3d, (float(tile_row), float(tile_col))
 
 
 def calibrated_baseline_estimate(param_dict: dict) -> float:
@@ -1497,7 +1506,7 @@ def generate_training_frames(param_dict: dict, n: int, tile_center=None) -> list
 def generate_training_data(param_dict: dict, out_dir: str, n_ims: int, stop_event=None) -> None:
     """Generates n_ims simulated training frames + ground truth into out_dir/{x/, y.pickle,
     param.pickle}. Starts clean: deletes this function's own earlier outputs (numbered frames in
-    x/, y.pickle, param.pickle, the training memmap cache) but nothing else in out_dir."""
+    x/, y.pickle, param.pickle, tile_centers.json, the training memmap cache) but nothing else in out_dir."""
     x_dir = os.path.join(out_dir, "x")
     os.makedirs(x_dir, exist_ok=True)
     y_pickle_path = os.path.join(out_dir, "y.pickle")
@@ -1507,7 +1516,7 @@ def generate_training_data(param_dict: dict, out_dir: str, n_ims: int, stop_even
         if ext.lower() in ('.tif', '.tiff') and stem.isdigit():
             os.remove(os.path.join(x_dir, f))
             removed += 1
-    for f in ("y.pickle", "param.pickle", "x_memmap.dat", "x_ids.npy"):
+    for f in ("y.pickle", "param.pickle", "x_memmap.dat", "x_ids.npy", "tile_centers.json"):
         if os.path.isfile(os.path.join(out_dir, f)):
             os.remove(os.path.join(out_dir, f))
     if removed:
@@ -1525,6 +1534,7 @@ def generate_training_data(param_dict: dict, out_dir: str, n_ims: int, stop_even
     }
 
     labels_dict = {}
+    tile_centers = {}  # frame -> sensor [row, col] of its centre, for the training monitor
 
     model = ImModelTraining(param_dict)
     sampling = Sampling(param_dict)
@@ -1536,7 +1546,8 @@ def generate_training_data(param_dict: dict, out_dir: str, n_ims: int, stop_even
         if stop_event is not None and stop_event.is_set():
             print(f"[TD] stopped at frame {k}/{n_ims}")
             break
-        im, xyz_ids, blob3d = _simulate_one_frame(model, sampling, param_dict)
+        im, xyz_ids, blob3d, tile_center = _simulate_one_frame(model, sampling, param_dict)
+        tile_centers[f"{start_i + k:05d}.tif"] = tile_center
         fname = f"{start_i + k:05d}.tif"
         io.imsave(os.path.join(x_dir, fname), im, check_contrast=False)
         labels_dict[fname] = (xyz_ids, blob3d)
@@ -1548,6 +1559,8 @@ def generate_training_data(param_dict: dict, out_dir: str, n_ims: int, stop_even
         pickle.dump(labels_dict, f, protocol=pickle.HIGHEST_PROTOCOL)
     with open(os.path.join(out_dir, "param.pickle"), "wb") as f:
         pickle.dump(param_dict, f, protocol=pickle.HIGHEST_PROTOCOL)
+    with open(os.path.join(out_dir, "tile_centers.json"), "w") as f:
+        json.dump(tile_centers, f)
     print(f"[TD] done. wrote {written} frames to {out_dir}.")
 
 
@@ -1696,18 +1709,13 @@ def _kde_blur(vol, kernel):
 
 def _make_post_epoch_fn(live_box, validate_ds, param_dict, t0, sample_viz_every_epochs, loss_fn):
     """Builds the per-epoch callback passed as Trainer.fit(post_epoch_fn=...). Tracks loss/LR
-    history and, every epoch, renders the next validation frame's input and its predicted vs
-    ground-truth max-projection after the loss's Gaussian blur, i.e. what the MSE compares
-    (+ a best-effort Jaccard/RMSE readout), into live_box for the GUI's live monitor.
-    sample_viz_every_epochs is unused (kept for config compatibility). Never raises."""
+    history and, every epoch, decodes the next validation frame's prediction and renders the
+    predicted emitters as PSFs with the training data's own mask and parameters, so the GUI can
+    overlay them on the input frame (+ a best-effort Jaccard/RMSE readout).
+    sample_viz_every_epochs and loss_fn are unused (kept for the call signature). Never raises."""
     device = param_dict['device']
     train_loss_history, test_loss_history, lr_history = [], [], []
-
-    # Defensive even though train_model() already passes a non-empty dataset here (falling
-    # back to a train-partition sample when the validation split is empty) -- this function's
-    # own docstring promises "never raises", so guard again rather than rely solely on the
-    # caller getting that right.
-    volume2xyz = None
+    volume2xyz = psf_model = None
     try:
         volume2xyz = Volume2XYZ(params={
             'blob_r': param_dict['blob_r'], 'vs_xy': param_dict['vs_xy'],
@@ -1716,6 +1724,27 @@ def _make_post_epoch_fn(live_box, validate_ds, param_dict, t0, sample_viz_every_
         })
     except Exception as exc:
         print(f"[TRAIN] WARNING: could not build Volume2XYZ for the debug panel: {exc}")
+    tile_centers = {}
+    try:
+        with open(os.path.join(param_dict['td_folder'], "tile_centers.json")) as f:
+            tile_centers = json.load(f)
+        psf_model = ImModelTraining(param_dict)
+    except Exception as exc:
+        print(f"[TRAIN] note: predicted PSFs not shown in the monitor "
+              f"(training data predates saved frame positions; regenerate it): {exc}")
+    H, W = param_dict['H'], param_dict['W']
+    ps_xy = param_dict['ps_camera'] / param_dict['M']
+    max_shown = 60
+
+    def render_predicted(xyz_rec, conf, tile_center):
+        canvas = np.zeros((H, W), dtype=np.float32)
+        set_tile_axis(psf_model, param_dict, tile_center)
+        for k in np.argsort(-np.asarray(conf))[:max_shown]:
+            x_um, y_um, z_um = (float(v) for v in xyz_rec[k])
+            xyzp = np.array([x_um, y_um, z_um - param_dict['nfp_training_um'], 1e4], dtype=np.float32)
+            paste_psf(canvas, psf_model.psf_patch_clean(xyzp),
+                      int(round(y_um / ps_xy + (H - 1) / 2)), int(round(x_um / ps_xy + (W - 1) / 2)))
+        return canvas
 
     def post_epoch_fn(epoch, total_epochs, train_loss, test_loss, is_best, best_metric,
                        epochs_without_improvement, lr, model):
@@ -1737,34 +1766,30 @@ def _make_post_epoch_fn(live_box, validate_ds, param_dict, t0, sample_viz_every_
         if len(validate_ds) > 0:
             try:
                 idx = (epoch - 1) % len(validate_ds)
-                viz_x, viz_y = validate_ds[idx]
+                viz_x, _ = validate_ds[idx]
                 frame_id = validate_ds.list_IDs[idx]
                 gt_ids = np.asarray(validate_ds.labels[frame_id][0])
+                WW, HH = param_dict['WW'], param_dict['HH']
+                x_gt = (gt_ids[:, 0] - (WW - 1) / 2) * param_dict['vs_xy']
+                y_gt = (gt_ids[:, 1] - (HH - 1) / 2) * param_dict['vs_xy']
+                z_gt = (gt_ids[:, 2] + 0.5) * param_dict['vs_z'] + param_dict['zrange'][0]
                 snapshot['input_frame'] = viz_x[0]
                 snapshot['viz_frame_name'] = frame_id
+                snapshot['viz_epoch'] = epoch
+                snapshot.update(pred_psf=None, n_predicted=None, sample_jaccard=None,
+                                sample_rmse_xy=None, sample_rmse_z=None)  # don't carry over the last frame's
+                snapshot['gt_px'] = np.c_[x_gt / ps_xy + (W - 1) / 2, y_gt / ps_xy + (H - 1) / 2]  # (col, row)
                 model.eval()
                 with torch.no_grad():
-                    x_t = torch.from_numpy(viz_x).unsqueeze(0).to(device)
-                    pred = model(x_t)
-                    y_t = torch.from_numpy(viz_y).unsqueeze(0).to(device)
-                    pred_kde = _kde_blur(pred, loss_fn.kernel)
-                    target_kde = _kde_blur(y_t, loss_fn.kernel)
-                snapshot['pred_proj'] = pred_kde[0].max(dim=0).values.cpu().numpy()
-                snapshot['target_proj'] = target_kde[0].max(dim=0).values.cpu().numpy()
-                # conv3d has no xy padding, so the blurred volume is cropped by this much per side
-                xy_crop = (loss_fn.kernel.size(-1) - 1) // 2
-                snapshot['gt_xy_proj'] = (gt_ids[:, :2] - xy_crop) if len(gt_ids) else np.zeros((0, 2))
-                snapshot['viz_epoch'] = epoch
-
+                    pred = model(torch.from_numpy(viz_x).unsqueeze(0).to(device))
                 if volume2xyz is not None:
-                    xyz_rec, _ = volume2xyz(pred)
-                    xyz_ids = gt_ids
-                    WW, HH = param_dict['WW'], param_dict['HH']
-                    x_gt = (xyz_ids[:, 0] - (WW - 1) / 2) * param_dict['vs_xy']
-                    y_gt = (xyz_ids[:, 1] - (HH - 1) / 2) * param_dict['vs_xy']
-                    z_gt = (xyz_ids[:, 2] + 0.5) * param_dict['vs_z'] + param_dict['zrange'][0]
+                    xyz_rec, conf = volume2xyz(pred)
+                    n_rec = 0 if xyz_rec is None else len(xyz_rec)
+                    snapshot['n_predicted'] = n_rec
+                    if n_rec and psf_model is not None and frame_id in tile_centers:
+                        snapshot['pred_psf'] = render_predicted(xyz_rec, conf, tile_centers[frame_id])
                     xyz_gt = np.c_[x_gt, y_gt, z_gt]
-                    if xyz_rec is not None and len(xyz_rec) > 0 and len(xyz_gt) > 0:
+                    if n_rec and len(xyz_gt):
                         jacc, rmse_xy, rmse_z, _ = calc_jaccard_rmse(xyz_gt, xyz_rec, 0.1)
                         snapshot['sample_jaccard'] = jacc
                         snapshot['sample_rmse_xy'] = rmse_xy

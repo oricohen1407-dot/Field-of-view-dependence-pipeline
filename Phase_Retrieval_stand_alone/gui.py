@@ -123,7 +123,7 @@ CRITICAL_CSS = """
 #td_sliders .row { gap: 6px !important; }
 #td_sliders .block { padding: 2px 8px !important; }
 #td_sliders [data-testid="block-info"] { margin-bottom: 0 !important; font-size: 0.85rem; }
-#td_samples img, #td_real img { image-rendering: pixelated; }
+#td_samples img, #td_real img, #train_sample img { image-rendering: pixelated; }
 /* real crop sits at the frame image's vertical middle (bottom padding offsets the frame slider below the image) */
 #td_real_col { align-self: stretch; justify-content: center; padding-bottom: var(--td-real-shift, 90px); }
 .critical-config {
@@ -586,11 +586,10 @@ def _build_train_live_figure(live_box: dict):
     no_improve = live_box.get('epochs_without_improvement', 0)
     early_stop = live_box.get('early_stopping_patience')
 
-    fig = Figure(figsize=(12, 8), constrained_layout=True, facecolor="white")
+    fig = Figure(figsize=(12, 3.6), constrained_layout=True, facecolor="white")
     FigureCanvasAgg(fig)
-    top, bottom = fig.subfigures(2, 1, height_ratios=[1, 1.25], hspace=0.04)
-    gs = top.add_gridspec(1, 4, width_ratios=[2.2, 1.3, 0.05, 1.2])
-    ax_loss, ax_lr, ax_info = top.add_subplot(gs[0, 0]), top.add_subplot(gs[0, 1]), top.add_subplot(gs[0, 3])
+    gs = fig.add_gridspec(1, 4, width_ratios=[2.2, 1.3, 0.05, 1.2])
+    ax_loss, ax_lr, ax_info = fig.add_subplot(gs[0, 0]), fig.add_subplot(gs[0, 1]), fig.add_subplot(gs[0, 3])
 
     x = list(range(1, len(train_hist) + 1))
     ax_loss.plot(x, train_hist, color=_TR_TRAIN, linewidth=2, label="Training")
@@ -627,45 +626,45 @@ def _build_train_live_figure(live_box: dict):
         ax_info.text(1, yk, value, fontsize=10, color=_TR_INK, fontweight="bold", ha="right",
                      transform=ax_info.transAxes, va="center")
 
-    ax_in, ax_pred, ax_tgt = bottom.subplots(1, 3)
-    inp = live_box.get('input_frame')
-    pred_proj = live_box.get('pred_proj')
-    target_proj = live_box.get('target_proj')
-    gt_xy = live_box.get('gt_xy_proj')
-    if inp is not None:
-        lo, hi = np.percentile(inp, [1, 99.8])
-        ax_in.imshow(inp, cmap="gray", vmin=lo, vmax=hi if hi > lo else lo + 1)
-    if pred_proj is not None and target_proj is not None:
-        # one scale for both, so a weak, diffuse prediction isn't stretched to look like the target
-        vmax = max(float(pred_proj.max()), float(target_proj.max())) or 1.0
-        for ax, img in ((ax_pred, pred_proj), (ax_tgt, target_proj)):
-            ax.imshow(img, cmap="magma", vmin=0.0, vmax=vmax)
-            if gt_xy is not None and len(gt_xy):
-                ax.scatter(gt_xy[:, 0], gt_xy[:, 1], s=60, facecolors="none", edgecolors=_TR_GT,
-                           linewidths=1.2, label="True emitter position")
-            ax.set_xlim(-0.5, img.shape[1] - 0.5)
-            ax.set_ylim(img.shape[0] - 0.5, -0.5)
-        if gt_xy is not None and len(gt_xy):
-            ax_tgt.legend(fontsize=8, loc="lower right", frameon=True, framealpha=0.85)
-    for ax, title in ((ax_in, "Network input: simulated frame"),
-                      (ax_pred, "Network output (max over z)"),
-                      (ax_tgt, "Ground truth (max over z)")):
-        ax.set_title(title, loc="left", fontsize=11, fontweight="bold", color=_TR_INK)
-        ax.set_xticks([]); ax.set_yticks([])
-        for spine in ax.spines.values():
-            spine.set_color("#d1d5db")
-
-    head = f"Validation frame {live_box.get('viz_frame_name', '')}, epoch {live_box.get('viz_epoch', epoch)}"
-    jacc = live_box.get('sample_jaccard')
-    if jacc is not None:
-        parts = [f"Jaccard {jacc:.2f}"]
-        if live_box.get('sample_rmse_xy') is not None:
-            parts.append(f"lateral RMSE {live_box['sample_rmse_xy'] * 1000:.0f} nm")
-        if live_box.get('sample_rmse_z') is not None:
-            parts.append(f"axial RMSE {live_box['sample_rmse_z'] * 1000:.0f} nm")
-        head += "   ·   " + ",  ".join(parts)
-    bottom.suptitle(head, fontsize=10, color=_TR_MUTED, x=0.01, ha="left")
     return fig
+
+
+_TR_PURPLE = np.array([168, 85, 247], np.float32)
+_TR_RING = np.array([34, 197, 94], np.uint8)
+
+
+def _train_sample_panel(live_box: dict, with_prediction: bool):
+    """(RGB image, caption): the epoch's input frame with thin rings at the true emitters, and,
+    with_prediction, the predicted emitters rendered as PSFs overlaid in purple."""
+    inp = live_box.get('input_frame')
+    if inp is None:
+        return None, "Sample frame (appears after the first epoch)"
+    up = 4
+    lo, hi = np.percentile(inp, [1, 99.8])
+    gray = np.clip((inp - lo) / ((hi - lo) or 1.0), 0, 1)
+    rgb = np.repeat(gray[..., None], 3, axis=2) * 255.0
+    pred = live_box.get('pred_psf')
+    if with_prediction and pred is not None and pred.max() > 0:
+        a = (np.clip(pred / pred.max(), 0, 1) * 0.85)[..., None]
+        rgb = rgb * (1 - a) + _TR_PURPLE * a
+    rgb = np.kron(rgb.astype(np.uint8), np.ones((up, up, 1), np.uint8))
+    gt = live_box.get('gt_px')
+    if gt is not None and len(gt):
+        yy, xx = np.mgrid[0:rgb.shape[0], 0:rgb.shape[1]]
+        for col, row in gt:
+            d = np.hypot(xx - (col + 0.5) * up, yy - (row + 0.5) * up)
+            rgb[(d > 7.0) & (d < 8.2)] = _TR_RING
+    name, ep = live_box.get('viz_frame_name', ''), live_box.get('viz_epoch', '')
+    cap = f"Validation frame {name}, epoch {ep}: input, green rings = true emitters"
+    if with_prediction:
+        n = live_box.get('n_predicted')
+        if pred is None:
+            cap += " | no predicted emitters to show" if n == 0 or n is None else " | predicted PSFs unavailable (regenerate the training data)"
+        else:
+            cap += f" | purple = {n} predicted emitter(s) rendered as PSFs"
+            if live_box.get('sample_jaccard') is not None:
+                cap += f", Jaccard {live_box['sample_jaccard']:.2f}"
+    return rgb, cap
 
 
 def _build_inference_live_figure(live_box: dict):
@@ -1331,8 +1330,9 @@ def build_demo() -> gr.Blocks:
                             )
                             with gr.Row(equal_height=True):
                                 folder_upload = gr.File(
-                                    label="Browse for calibration data folder",
+                                    label="Browse for calibration data folder (.tif / .tiff only)",
                                     file_count="directory",
+                                    file_types=[".tif", ".tiff"],  # other files in the folder are skipped
                                 )
                                 with gr.Column():
                                     onaxis_picker = gr.Dropdown(
@@ -1569,6 +1569,12 @@ def build_demo() -> gr.Blocks:
                 )
                 td_canvas_size = gr.Number(label="Training-frame canvas size (px)", value=defaults[55], precision=0,
                                            elem_id="td_canvas_size")
+                td_sensor_size = gr.Number(
+                    label="Camera sensor size (px)", value=None, precision=0,
+                    info="Training frames are placed at random positions on a sensor this size, relative to the "
+                         "calibrated on-axis bead. Filled in from the sampled experiment frames; enter it "
+                         "yourself if you didn't sample any.",
+                )
 
                 with gr.Accordion("Advanced", open=False):
                     with gr.Row(equal_height=True):
@@ -1646,6 +1652,8 @@ def build_demo() -> gr.Blocks:
 
                 gr.Markdown("**Live training monitor**")
                 train_live_plot = gr.Plot(show_label=False)
+                train_sample_image = gr.Image(label="Sample frame (appears after the first epoch)",
+                                              interactive=False, buttons=[], elem_id="train_sample", height=520)
                 train_summary = gr.Textbox(
                     show_label=False, interactive=False,
                     placeholder="Best/last checkpoint paths appear here once training finishes.",
@@ -2375,18 +2383,18 @@ def build_demo() -> gr.Blocks:
             no_slider = gr.update(minimum=0, maximum=1, value=0)
             if not path or not str(path).strip():
                 return (None, None, None, "Enter an experimental data path (on the server hosting this GUI) first.",
-                        no_slider, None, None)
+                        no_slider, None, None, gr.skip())
             try:
                 sample = app_utils.sample_experimental_frames(str(path).strip(), n_samples)
             except Exception as exc:
-                return None, None, None, f"[ERROR] {exc}", no_slider, None, None
+                return None, None, None, f"[ERROR] {exc}", no_slider, None, None, gr.skip()
             mid_t = sample["T"] // 2
             # gr.Slider needs minimum < maximum, so a single sampled frame keeps maximum=1 and is locked
             t_update = gr.update(minimum=0, maximum=max(sample["T"] - 1, 1), value=mid_t, step=1,
                                  interactive=sample["T"] > 1)
             status = (f"Sampled {sample['T']} of {sample['total_pages_in_file']} frame(s) from '{path}'. "
                       f"Now click an area on the frame.")
-            return sample, None, _render_td_frame(sample, mid_t, None), status, t_update, None, None
+            return sample, None, _render_td_frame(sample, mid_t, None), status, t_update, None, None, min(sample["arrays"][0].shape)
 
         def on_td_frame_click(evt: gr.SelectData, frame_state, t, pr_results, *vals):
             n_out = 13
@@ -2446,7 +2454,7 @@ def build_demo() -> gr.Blocks:
             except Exception as exc:
                 return gr.skip(), f"[ERROR] {exc}"
 
-        def on_td_simulate(pr_results, out_dir, n_ims, frame_state, *vals):
+        def on_td_simulate(pr_results, out_dir, n_ims, frame_state, sensor_size, *vals):
             # also blocks against a concurrent Run-tab phase retrieval — see the matching guard
             # in run_handler for why (shared sys.stdout redirection).
             with _busy_lock:
@@ -2467,9 +2475,15 @@ def build_demo() -> gr.Blocks:
                 _td_run_state["busy"] = False
                 yield "[ERROR] Load Phase Retrieval Results first.", gr.update(interactive=True), gr.update(interactive=False)
                 return
+            full_fov = _full_fov_from_frame_state(frame_state) or (int(sensor_size) if sensor_size else None)
+            if not full_fov:
+                _td_run_state["busy"] = False
+                yield ("[ERROR] Sample experiment frames (section 2) or enter the camera sensor size (section 3) first.",
+                       gr.update(interactive=True), gr.update(interactive=False))
+                return
             try:
                 cfg = fields_to_config(*vals)
-                param_dict = cfg.generate_training_param_dict(pr_results, _full_fov_from_frame_state(frame_state))
+                param_dict = cfg.generate_training_param_dict(pr_results, full_fov)
             except Exception as exc:
                 _td_run_state["busy"] = False
                 yield f"[CONFIG ERROR] {exc}", gr.update(interactive=True), gr.update(interactive=False)
@@ -2556,12 +2570,12 @@ def build_demo() -> gr.Blocks:
                 # guard for why (this branch also fires when a DIFFERENT tab is the busy one).
                 yield ("[ERROR] Another run (Phase Retrieval, Generate Training Data, or Train Model) "
                        "is already in progress.", gr.skip(), gr.skip(),
-                       gr.skip(), gr.skip())
+                       gr.skip(), gr.skip(), gr.skip())
                 return
             if td_meta is None:
                 _train_run_state["busy"] = False
                 yield ("[ERROR] Load Training Data first.", gr.skip(), gr.skip(),
-                       gr.update(interactive=True), gr.update(interactive=False))
+                       gr.update(interactive=True), gr.update(interactive=False), gr.skip())
                 return
             try:
                 cfg = fields_to_config(*vals)
@@ -2569,7 +2583,7 @@ def build_demo() -> gr.Blocks:
             except Exception as exc:
                 _train_run_state["busy"] = False
                 yield (f"[CONFIG ERROR] {exc}", gr.skip(), gr.skip(),
-                       gr.update(interactive=True), gr.update(interactive=False))
+                       gr.update(interactive=True), gr.update(interactive=False), gr.skip())
                 return
 
             q: queue.SimpleQueue = queue.SimpleQueue()
@@ -2597,6 +2611,7 @@ def build_demo() -> gr.Blocks:
 
             log = ""
             last_seen_version = 0
+            last_panel = None  # (version, phase) last shown
             while True:
                 try:
                     chunk = q.get(timeout=0.2)
@@ -2611,8 +2626,15 @@ def build_demo() -> gr.Blocks:
                     plot_update = _build_train_live_figure(live_box)
                 else:
                     plot_update = gr.skip()
+                # sample panel: input frame, then input + predicted PSFs, alternating every second
+                phase = int(time.time()) % 2
+                panel_update = gr.skip()
+                if "input_frame" in live_box and last_panel != (version, phase):
+                    last_panel = (version, phase)
+                    img, cap = _train_sample_panel(live_box, with_prediction=bool(phase))
+                    panel_update = gr.update(value=img, label=cap)
                 stop_btn_update = gr.skip() if stop_event.is_set() else gr.update(interactive=True)
-                yield log, plot_update, gr.skip(), gr.update(interactive=False), stop_btn_update
+                yield log, plot_update, gr.skip(), gr.update(interactive=False), stop_btn_update, panel_update
 
             while not q.empty():
                 log += q.get_nowait()
@@ -2623,8 +2645,10 @@ def build_demo() -> gr.Blocks:
             _train_run_state["stop_event"] = None
             log += "\n\n--- DONE ---" if run_error[0] is None else f"\n\n--- FAILED: {run_error[0]} ---"
             summary = f"net_file={result[0][0]}, fit_file={result[0][1]}" if result[0] else gr.skip()
+            img, cap = _train_sample_panel(live_box, with_prediction=True)
             yield (log, plot_update, summary,
-                   gr.update(interactive=True), gr.update(value="Stop", interactive=False))
+                   gr.update(interactive=True), gr.update(value="Stop", interactive=False),
+                   gr.update(value=img, label=cap) if img is not None else gr.skip())
 
         def on_train_stop():
             if _train_run_state["stop_event"] is not None:
@@ -2869,7 +2893,7 @@ def build_demo() -> gr.Blocks:
         td_sample_btn.click(
             fn=on_td_sample_frames, inputs=[td_exp_data_file, td_subsample_n],
             outputs=[td_frame_state, td_square_state, td_frame_image, td_sample_status, td_t_slider,
-                     td_real_image, td_samples_image],
+                     td_real_image, td_samples_image, td_sensor_size],
         )
         td_frame_image.select(
             fn=on_td_frame_click, inputs=[td_frame_state, td_t_slider, td_pr_results_state] + all_fields,
@@ -2912,7 +2936,7 @@ def build_demo() -> gr.Blocks:
             hi.release(fn=_td_max_released, inputs=[lo, hi], outputs=[lo]).then(**td_refresh_args)
         td_simulate_btn.click(
             fn=on_td_simulate,
-            inputs=[td_pr_results_state, td_out_dir, td_n_ims, td_frame_state] + all_fields,
+            inputs=[td_pr_results_state, td_out_dir, td_n_ims, td_frame_state, td_sensor_size] + all_fields,
             outputs=[td_log_out, td_simulate_btn, td_stop_btn],
         )
         td_stop_btn.click(fn=on_td_stop, outputs=td_stop_btn)
@@ -2924,7 +2948,7 @@ def build_demo() -> gr.Blocks:
         train_tab.select(fn=on_train_load_td, inputs=[train_data_dir], outputs=[train_td_meta_state, train_td_status])
         train_start_btn.click(
             fn=on_train_start, inputs=[train_td_meta_state] + all_fields,
-            outputs=[train_log_out, train_live_plot, train_summary, train_start_btn, train_stop_btn],
+            outputs=[train_log_out, train_live_plot, train_summary, train_start_btn, train_stop_btn, train_sample_image],
         )
         train_stop_btn.click(fn=on_train_stop, outputs=train_stop_btn)
 

@@ -237,6 +237,7 @@ class Config:
             'mask_offset_in_um': pr_results['d_um'],
             'centralBeadCoordinates_pixel': [H / 2, W / 2],
             'full_fov_px': full_fov_px,
+            'onaxis_sensor_px': [float(v) for v in self.user.central_bead_coordinates_pixel],  # [row, col] from calibration
             'bitdepth': self.advanced.bitdepth,
             'baseline': self.advanced.baseline, 'read_std': self.advanced.read_std,
             'non_uniform_noise_flag': self.advanced.non_uniform_noise_flag,
