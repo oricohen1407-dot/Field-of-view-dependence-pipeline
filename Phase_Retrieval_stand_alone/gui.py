@@ -907,6 +907,26 @@ def _draw_box(rgb: np.ndarray, bbox, color, thickness: int = _BOX_THICKNESS) -> 
     rgb[r0:r1, max(c1 - thickness, c0):c1] = color_arr
 
 
+def _draw_cross(rgb: np.ndarray, row, col, color, arm: int, thickness: int) -> None:
+    """Crosshair centred on (row, col) with an open centre so the point itself stays visible."""
+    H, W = rgb.shape[:2]
+    r, c, h, gap = int(round(row)), int(round(col)), thickness // 2, max(2, arm // 3)
+    color_arr = np.array(color, dtype=np.uint8)
+    for a, b in ((r - arm, r - gap), (r + gap + 1, r + arm + 1)):
+        rgb[max(a, 0):max(min(b, H), 0), max(c - h, 0):max(min(c - h + thickness, W), 0)] = color_arr
+    for a, b in ((c - arm, c - gap), (c + gap + 1, c + arm + 1)):
+        rgb[max(r - h, 0):max(min(r - h + thickness, H), 0), max(a, 0):max(min(b, W), 0)] = color_arr
+
+
+def _parse_onaxis(central_json):
+    """[row, col] from the Configure tab's central-bead field, or None if it can't be read."""
+    try:
+        row, col = json.loads(str(central_json))
+        return float(row), float(col)
+    except Exception:
+        return None
+
+
 def _render_raw_frame(stack_state: dict, z, emitters: list, pending: dict | None = None) -> np.ndarray:
     """Grayscale Z-slice rendered as RGB with hollow-square markers: green for the on-axis
     (central) emitter's saved crop, yellow for every other confirmed OFF-axis emitter crop
@@ -1252,6 +1272,50 @@ PR_PARAMS = [("d_um", "d: mask distance from BFP (µm)", 1), ("g_sigma", "g_sigm
              ("nfp_offset_um", "NFP offset (µm)", 3), ("nfp_range_um", "NFP range (µm)", 2)]
 
 
+INFER_NET_PARAMS = [("zmin", "Z min (µm)", 3), ("zmax", "Z max (µm)", 3), ("tile_px", "Tile size (px)", 0),
+                    ("blob_r", "Blob radius (voxels)", 0), ("blob_sigma", "Blob sigma", 3)]
+IMPORTED_NETS_DIR = PROJECT_DIR / "imported_nets"
+
+
+def _import_net(tmp_path: str) -> str:
+    IMPORTED_NETS_DIR.mkdir(exist_ok=True)
+    dest = IMPORTED_NETS_DIR / Path(tmp_path).name
+    shutil.copyfile(tmp_path, dest)
+    return str(dest)
+
+
+def _infer_net_outputs(net_path, overrides, cfg):
+    """(net state, status, settings source, net path text, *box values): the network to use and its settings --
+    current Generate Training Data settings, replaced by any saved in the network file, then
+    by the user's overrides."""
+    if not net_path or not os.path.isfile(net_path):
+        return (None, "No trained network found yet: train one in the Train Model step, or pick a "
+                      "network file below.", "", "") + (None,) * len(INFER_NET_PARAMS)
+    try:
+        info = app_utils.read_net_file(net_path)
+    except Exception as exc:
+        return (None, f"[ERROR] Could not read {Path(net_path).name}: {exc}", "", net_path) + (None,) * len(INFER_NET_PARAMS)
+    t = cfg.training
+    zmin, zmax = (float(x) for x in (t.zrange_um if t.zrange_um.strip() else cfg.user.zrange).split(','))
+    loaded = dict(zmin=zmin, zmax=zmax, tile_px=int(t.canvas_size_px), blob_r=int(t.blob_r),
+                  blob_sigma=float(t.blob_sigma))
+    saved = info['settings']
+    if saved:
+        loaded.update({k: saved[k] for k in loaded if k in saved})
+        source = "Settings saved with this network."
+    else:
+        source = ("This network file has no saved settings, so they are taken from the current "
+                  "Generate Training Data settings: check they match the ones it was trained with.")
+    loaded = {k: round(v, dec) if dec else int(v) for (k, _, dec), v in zip(INFER_NET_PARAMS, loaded.values())}
+    used = dict(loaded, **(overrides or {}))
+    status = f"Network: {Path(net_path).name} ({info['D']} z slices, up-sampling {info['us_factor']})."
+    if overrides:
+        names = {k: label.split(" (")[0] for k, label, _ in INFER_NET_PARAMS}
+        status += " Overridden by you: " + ", ".join(f"{names[k]} {loaded[k]} → {v}" for k, v in overrides.items()) + "."
+    state = dict(used, path=net_path, D=info['D'], us_factor=info['us_factor'], loaded=loaded)
+    return (state, status, source, net_path) + tuple(used[k] for k, _, _ in INFER_NET_PARAMS)
+
+
 def _pr_results_mtime():
     f = Path(RESULTS_DIR) / "results.json"
     return f.stat().st_mtime if f.exists() else None
@@ -1555,12 +1619,14 @@ def build_demo() -> gr.Blocks:
                 gr.Markdown(
                     "### 1. Load fitted PSF parameters from Phase Retrieval\n"
                     "The latest Phase Retrieval results load automatically. To try other values, "
-                    "click **Override**, edit the boxes, then click **Apply**."
+                    "click **Override**, edit the boxes, then click **Apply**. **Revert** returns to the loaded results."
                 )
                 with gr.Row(equal_height=True):
                     td_pr_boxes = [gr.Number(label=label, value=v, interactive=False)
                                    for (_, label, _), v in zip(PR_PARAMS, initial_pr_values)]
-                td_pr_override_btn = gr.Button("Override")
+                with gr.Row():
+                    td_pr_override_btn = gr.Button("Override")
+                    td_pr_revert_btn = gr.Button("Revert", interactive=False)
                 td_pr_status = gr.Textbox(show_label=False, interactive=False, value=initial_pr_status)
                 td_pr_results_state = gr.State(initial_pr_results)
                 td_mask_override = gr.State("")
@@ -1596,7 +1662,7 @@ def build_demo() -> gr.Blocks:
                 with gr.Row(equal_height=False):
                     with gr.Column(scale=3, min_width=260):
                         td_frame_image = gr.Image(
-                            label="Click an area (square = one training frame)", interactive=False,
+                            label="Click an area (square = one training frame, green cross = on-axis point)", interactive=False,
                             elem_id="td_frame_image",
                         )
                         td_t_slider = gr.Slider(label="Sampled frame", minimum=0, maximum=1, step=1, value=0)
@@ -1620,18 +1686,10 @@ def build_demo() -> gr.Blocks:
                         with gr.Row():
                             td_zmin = gr.Slider(label="Z min (µm)", value=defaults[53], **_td_slider_range(defaults[53], defaults[54], 6, 0.05))
                             td_zmax = gr.Slider(label="Z max (µm)", value=defaults[54], **_td_slider_range(defaults[53], defaults[54], 6, 0.05))
-                        td_diag_status = gr.Textbox(
-                            show_label=False, interactive=False,
-                            placeholder="Sample frames, then click an area on the frame to calibrate signal and background from it.",
-                        )
+                        td_nfp_training = gr.Slider(label="NFP Center (µm)", value=defaults[80],
+                                                    **_td_slider_range(defaults[80], defaults[80], 6, 0.05))
 
                 gr.Markdown("### 3. More simulation settings")
-                td_nfp_training = gr.Number(
-                    label="Training NFP (z of best focus, µm)", value=defaults[80],
-                    info="Defaults to the midpoint of Z min/Z max. Shifts the simulated PSFs' "
-                         "defocus so emitters above this z render as above focus and emitters "
-                         "below it render as below focus, instead of all defocusing the same way.",
-                )
                 td_canvas_size = gr.Number(label="Training-frame canvas size (px)", value=defaults[55], precision=0,
                                            elem_id="td_canvas_size")
                 td_sensor_size = gr.Number(
@@ -1730,29 +1788,42 @@ def build_demo() -> gr.Blocks:
 
                 _stage_nav(3)
 
-            with gr.Tab("Inference", id="inference"):
-                gr.Markdown("### 1. Load Training Data")
-                with gr.Row(equal_height=True):
-                    infer_load_td_btn = gr.Button("Load Training Data")
-                    infer_td_status = gr.Textbox(
-                        show_label=False, interactive=False,
-                        placeholder="Click to load x/, y.pickle, param.pickle from the training-data folder below.",
-                    )
-                infer_td_meta_state = gr.State(None)
+            with gr.Tab("Inference", id="inference") as infer_tab:
+                gr.Markdown("### 1. Experimental data")
+                infer_exp_data_file = gr.Textbox(
+                    label="Experimental data to localize: multi-frame TIFF or folder of frame TIFFs (path on the server hosting this GUI)",
+                    value=defaults[83],
+                )
+                infer_training_data_dir = gr.Textbox(value=defaults[81] or "", visible=False)
 
-                gr.Markdown("### 2. Configure")
+                gr.Markdown(
+                    "### 2. Network\n"
+                    "The best network from the Train Model step loads automatically. Its settings are shown "
+                    "below; to try other values, click **Override**, edit the boxes, then click **Apply**. "
+                    "**Revert** returns to the loaded settings."
+                )
+                infer_net_status = gr.Textbox(show_label=False, interactive=False)
+                infer_net_source = gr.Textbox(show_label=False, interactive=False)
+                infer_checkpoint_path = gr.Textbox(label="Network file", value=defaults[82], interactive=False)
+                with gr.Row(equal_height=True):
+                    infer_net_boxes = [gr.Number(label=label, interactive=False, precision=dec if dec == 0 else None)
+                                       for _, label, dec in INFER_NET_PARAMS]
+                with gr.Row():
+                    infer_net_override_btn = gr.Button("Override")
+                    infer_net_revert_btn = gr.Button("Revert", interactive=False)
+                infer_net_state = gr.State(None)
+                infer_net_overrides = gr.State(None)
+                infer_net_editing = gr.State(False)
+                infer_net_key = gr.State(None)
+                infer_net_file_path = gr.State("")
+                with gr.Accordion("Use a different network (optional)", open=False):
+                    infer_net_file = gr.File(label="Browse for a network file (.pt)", file_types=[".pt"],
+                                             type="filepath", height=110)
+                    infer_net_trained_btn = gr.Button("Use the trained network")
+
+                gr.Markdown("### 3. Configure")
                 with gr.Group(elem_classes=["critical-config"]):
                     with gr.Row(equal_height=True):
-                        infer_training_data_dir = gr.Textbox(
-                            label="Training data folder",
-                            value=defaults[81] or str(PROJECT_DIR / "training_data"),
-                        )
-                        infer_checkpoint_path = gr.Textbox(label="Checkpoint path", value=defaults[82])
-                    with gr.Row(equal_height=True):
-                        infer_exp_data_file = gr.Textbox(
-                            label="Experimental data: multi-frame TIFF or folder of frame TIFFs (path on the server hosting this GUI)",
-                            value=defaults[83],
-                        )
                         infer_output_dir = gr.Textbox(
                             label="Output folder",
                             value=defaults[84] or str(PROJECT_DIR / "inference_results"),
@@ -2373,23 +2444,31 @@ def build_demo() -> gr.Blocks:
             # reload only when a new Phase Retrieval result was saved; that also drops the user's overrides
             mtime = _pr_results_mtime()
             if mtime == seen_mtime:
-                return (gr.skip(),) * (6 + len(PR_PARAMS))
+                return (gr.skip(),) * (7 + len(PR_PARAMS))
+            return _td_pr_reset(mask_path, mtime)
+
+        def _td_pr_reset(mask_path, mtime):
+            # editing, override btn, revert btn, overrides, mtime, results, status, *boxes
             results, status, *vals = _td_pr_outputs(mask_path, None)
-            return (False, gr.update(value="Override"), None, mtime, results, status,
+            return (False, gr.update(value="Override"), gr.update(interactive=False), None, mtime, results, status,
                     *[gr.update(value=v, interactive=False) for v in vals])
+
+        def on_td_pr_revert(mask_path):
+            return _td_pr_reset(mask_path, _pr_results_mtime())
 
         def on_td_pr_override(editing, mask_path, *values):
             # first click unlocks the boxes; second click (now "Apply") applies them and locks again
             results, _ = _load_pr_results_and_status()
             if results is None:
-                return (gr.skip(),) * (5 + len(PR_PARAMS))
+                return (gr.skip(),) * (6 + len(PR_PARAMS))
             if not editing:
-                return (True, gr.update(value="Apply"), gr.skip(), gr.skip(), gr.skip(),
+                return (True, gr.update(value="Apply"), gr.update(interactive=True), gr.skip(), gr.skip(), gr.skip(),
                         *[gr.update(interactive=True)] * len(PR_PARAMS))
             overrides = {k: float(v) for (k, _, dec), v in zip(PR_PARAMS, values)
                          if v is not None and float(v) != round(results[k], dec)}
             results, status, *vals = _td_pr_outputs(mask_path, overrides)
-            return (False, gr.update(value="Override"), overrides or None, results, status,
+            return (False, gr.update(value="Override"), gr.update(interactive=bool(overrides)),
+                    overrides or None, results, status,
                     *[gr.update(value=v, interactive=False) for v in vals])
 
         def on_td_mask_upload(tmp_path, overrides):
@@ -2416,13 +2495,17 @@ def build_demo() -> gr.Blocks:
                 return None
             return min(frame_state["arrays"][0].shape)
 
-        def _render_td_frame(frame_state, t, square):
+        def _render_td_frame(frame_state, t, square, central_json):
             t = max(0, min(int(t), frame_state["T"] - 1))
             gray = _normalize_slice(frame_state["arrays"][t], frame_state["vmin"], frame_state["vmax"])
             rgb = np.stack([gray, gray, gray], axis=-1).copy()
+            # thick enough to stay visible when the frame is shown at ~1/3 screen width
+            thickness = max(2, round(max(gray.shape) / 200))
             if square is not None:
-                # thick enough to stay visible when the frame is shown at ~1/3 screen width
-                _draw_box(rgb, square, _PENDING_BOX_COLOR, thickness=max(2, round(max(gray.shape) / 200)))
+                _draw_box(rgb, square, _PENDING_BOX_COLOR, thickness=thickness)
+            onaxis = _parse_onaxis(central_json)
+            if onaxis is not None:
+                _draw_cross(rgb, *onaxis, _ONAXIS_BOX_COLOR, arm=max(8, round(max(gray.shape) / 30)), thickness=thickness)
             return rgb
 
         def _td_square_at(frame_state, row, col, size):
@@ -2450,7 +2533,7 @@ def build_demo() -> gr.Blocks:
             t = max(0, min(int(t), frame_state["T"] - 1))
             return _td_rgb2x(_td_gray(frame_state["arrays"][t][r0:r1, c0:c1] - view["baseline"], view["hi"]))
 
-        def on_td_sample_frames(path, n_samples):
+        def on_td_sample_frames(path, n_samples, central_json):
             no_slider = gr.update(minimum=0, maximum=1, value=0)
             if not path or not str(path).strip():
                 return (None, None, None, "Enter an experimental data path (on the server hosting this GUI) first.",
@@ -2465,18 +2548,21 @@ def build_demo() -> gr.Blocks:
                                  interactive=sample["T"] > 1)
             status = (f"Sampled {sample['T']} of {sample['total_pages_in_file']} frame(s) from '{path}'. "
                       f"Now click an area on the frame.")
-            return sample, None, _render_td_frame(sample, mid_t, None), status, t_update, None, None, min(sample["arrays"][0].shape)
+            return sample, None, _render_td_frame(sample, mid_t, None, central_json), status, t_update, None, None, min(sample["arrays"][0].shape)
 
         def on_td_frame_click(evt: gr.SelectData, frame_state, t, pr_results, *vals):
-            n_out = 13
+            n_out = 12
             if not frame_state:
-                return (gr.skip(),) * (n_out - 1) + ("Sample experimental frames first.",)
+                gr.Warning("Sample experimental frames first.")
+                return (gr.skip(),) * n_out
             if pr_results is None:
-                return (gr.skip(),) * (n_out - 1) + ("Load Phase Retrieval results first (section 1).",)
+                gr.Warning("Load Phase Retrieval results first (section 1).")
+                return (gr.skip(),) * n_out
             try:
                 size = int(fields_to_config(*vals).training.canvas_size_px)
             except Exception as exc:
-                return (gr.skip(),) * (n_out - 1) + (f"[ERROR] {exc}",)
+                gr.Warning(str(exc))
+                return (gr.skip(),) * n_out
             square = _td_square_at(frame_state, evt.index[1], evt.index[0], size)
 
             # baseline = darkest pixel's mean over the sampled frames, its std^2 = noise variance;
@@ -2489,7 +2575,6 @@ def build_demo() -> gr.Blocks:
             vals = list(vals)
             for comp, v in [(td_bg_min, bg_min), (td_bg_max, bg_max), (td_noise_off_min, mean), (td_noise_off_max, mean)]:
                 vals[all_fields.index(comp)] = v
-            diag = f"Area baseline {mean:.1f} ± {std:.1f} counts, 99th-percentile pixel {exp_maxv:.1f}."
             sig_updates = (gr.skip(), gr.skip())
             try:
                 param_dict = fields_to_config(*vals).generate_training_param_dict(
@@ -2498,32 +2583,32 @@ def build_demo() -> gr.Blocks:
                 vals[all_fields.index(td_sig_min)], vals[all_fields.index(td_sig_max)] = sig_min, sig_max
                 top = max(20000, 1.5 * sig_max)
                 sig_updates = (gr.update(value=sig_min, maximum=top), gr.update(value=sig_max, maximum=top))
-                diag += f" Set signal {sig_min}–{sig_max} photons, background variance {bg_min}–{bg_max}."
             except Exception as exc:
-                diag += f" Set background variance {bg_min}–{bg_max}; [ERROR] signal not calibrated: {exc}"
+                gr.Warning(f"Signal not calibrated: {exc}")
             bg_top = max(1000, 1.5 * bg_max)
             seed = int(np.random.randint(0, 2 ** 31 - 1))
             r0, r1, c0, c1 = square
             crop = frame_state["arrays"][max(0, min(int(t), frame_state["T"] - 1))][r0:r1, c0:c1] - mean
-            view = {"baseline": mean, "hi": float(np.percentile(np.clip(crop, 0, None), 99.9)) or 1.0, "diag": diag}
+            view = {"baseline": mean, "hi": float(np.percentile(np.clip(crop, 0, None), 99.9)) or 1.0}
             real_img = _td_real(frame_state, t, square, view)
             try:
                 samples = _td_samples(pr_results, frame_state, square, seed, view, vals)
             except Exception as exc:
-                samples, diag = gr.skip(), f"{diag} [ERROR] {exc}"
-            view["diag"] = diag
-            return (square, seed, view, _render_td_frame(frame_state, t, square), real_img, samples,
+                samples = gr.skip()
+                gr.Warning(str(exc))
+            return (square, seed, view, _render_td_frame(frame_state, t, square, vals[all_fields.index(u_central)]), real_img, samples,
                     *sig_updates, gr.update(value=bg_min, maximum=bg_top), gr.update(value=bg_max, maximum=bg_top),
-                    mean, mean, diag)
+                    mean, mean)
 
         def on_td_refresh(pr_results, frame_state, square, seed, view, *vals):
             """Re-renders only the 4 samples (same emitters) after a slider change."""
             if pr_results is None or not frame_state or square is None:
-                return gr.skip(), gr.skip()
+                return gr.skip()
             try:
-                return _td_samples(pr_results, frame_state, square, seed, view, vals), view["diag"]
+                return _td_samples(pr_results, frame_state, square, seed, view, vals)
             except Exception as exc:
-                return gr.skip(), f"[ERROR] {exc}"
+                gr.Warning(str(exc))
+                return gr.skip()
 
         def on_td_simulate(pr_results, out_dir, n_ims, frame_state, sensor_size, *vals):
             # also blocks against a concurrent Run-tab phase retrieval — see the matching guard
@@ -2758,24 +2843,71 @@ def build_demo() -> gr.Blocks:
 
         # ── Inference tab handlers ──────────────────────────────────────────────
 
-        def on_infer_load_td(training_data_dir):
-            try:
-                meta = app_utils.load_training_data_metadata(str(training_data_dir))
-            except Exception as exc:
-                return None, f"[ERROR] Could not load training data: {exc}"
-            if meta is None:
-                return None, ("No training data found yet at this path — point this at a "
-                               "folder generate_training_data() has written to, or run "
-                               "Generate Training Data first.")
-            D, HH, WW = meta["labels"]["volume_size"]
-            return meta, f"Loaded. Volume size (D,H,W) = ({D},{HH},{WW})."
+        n_net = len(INFER_NET_PARAMS)
 
-        def on_infer_preview(td_meta, preview_frame_index, *vals):
-            if td_meta is None:
-                return None, "Load Training Data first."
+        def _infer_net_path(file_path, cfg):
+            return file_path or app_utils.newest_trained_net(cfg.training_run.checkpoint_dir)
+
+        def _infer_net_reset(file_path, vals):
+            # editing, override btn, revert btn, overrides, key, net state, status, source, net path, *boxes
             try:
                 cfg = fields_to_config(*vals)
-                param_dict, inference_dict = cfg.generate_inference_dict(td_meta)
+            except Exception as exc:
+                return (gr.skip(),) * 4 + (None, gr.skip(), f"[CONFIG ERROR] {exc}") + (gr.skip(),) * (2 + n_net)
+            path = _infer_net_path(file_path, cfg)
+            state, status, source, path_text, *vals_out = _infer_net_outputs(path, None, cfg)
+            return (False, gr.update(value="Override"), gr.update(interactive=False), None,
+                    _infer_net_key(path, cfg), state, status, source, path_text,
+                    *[gr.update(value=v, interactive=False) for v in vals_out])
+
+        def _infer_net_key(path, cfg):
+            t = cfg.training
+            mtime = os.path.getmtime(path) if path and os.path.isfile(path) else None
+            return [path, mtime, t.zrange_um, cfg.user.zrange, t.canvas_size_px, t.blob_r, t.blob_sigma]
+
+        def on_infer_tab_select(file_path, seen_key, *vals):
+            # reload only when the network or the settings it falls back on changed; that drops overrides
+            try:
+                cfg = fields_to_config(*vals)
+            except Exception:
+                return (gr.skip(),) * (9 + n_net)
+            if _infer_net_key(_infer_net_path(file_path, cfg), cfg) == seen_key:
+                return (gr.skip(),) * (9 + n_net)
+            return _infer_net_reset(file_path, vals)
+
+        def on_infer_net_override(editing, net_state, *args):
+            # first click unlocks the boxes; second click (now "Apply") applies them and locks again
+            boxes, vals = args[:n_net], args[n_net:]
+            if net_state is None:
+                return (gr.skip(),) * (8 + n_net)
+            if not editing:
+                return (True, gr.update(value="Apply"), gr.update(interactive=True), gr.skip(), gr.skip(), gr.skip(),
+                        gr.skip(), gr.skip(), *[gr.update(interactive=True)] * n_net)
+            loaded = net_state["loaded"]
+            overrides = {}
+            for (k, _, dec), v in zip(INFER_NET_PARAMS, boxes):
+                if v is None:
+                    continue
+                v = int(round(float(v))) if dec == 0 else round(float(v), dec)
+                if v != loaded[k]:
+                    overrides[k] = v
+            state, status, source, path_text, *vals_out = _infer_net_outputs(net_state["path"], overrides, fields_to_config(*vals))
+            return (False, gr.update(value="Override"), gr.update(interactive=bool(overrides)), overrides or None,
+                    state, status, source, path_text, *[gr.update(value=v, interactive=False) for v in vals_out])
+
+        def on_infer_net_upload(tmp_path, *vals):
+            path = _import_net(tmp_path) if tmp_path else ""
+            return (path,) + _infer_net_reset(path, vals)
+
+        def on_infer_use_trained(*vals):
+            return (None, "") + _infer_net_reset("", vals)
+
+        def on_infer_preview(net_state, preview_frame_index, *vals):
+            if net_state is None:
+                return None, "Load a network first (section 2)."
+            try:
+                cfg = fields_to_config(*vals)
+                param_dict, inference_dict = cfg.generate_inference_dict(net_state)
             except Exception as exc:
                 return None, f"[CONFIG ERROR] {exc}"
             try:
@@ -2783,7 +2915,7 @@ def build_demo() -> gr.Blocks:
             except Exception as exc:
                 return None, f"[ERROR] {exc}"
 
-        def on_infer_start(td_meta, *vals):
+        def on_infer_start(net_state, *vals):
             with _busy_lock:
                 if (_infer_run_state["busy"] or _run_state["busy"] or _td_run_state["busy"]
                         or _train_run_state["busy"]):
@@ -2796,14 +2928,14 @@ def build_demo() -> gr.Blocks:
                        "is already in progress.", gr.skip(), gr.skip(),
                        gr.skip(), gr.skip())
                 return
-            if td_meta is None:
+            if net_state is None:
                 _infer_run_state["busy"] = False
-                yield ("[ERROR] Load Training Data first.", gr.skip(), gr.skip(),
+                yield ("[ERROR] Load a network first (section 2).", gr.skip(), gr.skip(),
                        gr.update(interactive=True), gr.update(interactive=False))
                 return
             try:
                 cfg = fields_to_config(*vals)
-                param_dict, inference_dict = cfg.generate_inference_dict(td_meta)
+                param_dict, inference_dict = cfg.generate_inference_dict(net_state)
             except Exception as exc:
                 _infer_run_state["busy"] = False
                 yield (f"[CONFIG ERROR] {exc}", gr.skip(), gr.skip(),
@@ -2984,17 +3116,25 @@ def build_demo() -> gr.Blocks:
             outputs=[results_dropdown, results_image, results_plot, results_status],
         )
         td_pr_outs = [td_pr_results_state, td_pr_status] + td_pr_boxes
+        td_pr_reset_outs = [td_pr_editing, td_pr_override_btn, td_pr_revert_btn, td_pr_overrides, td_pr_mtime] + td_pr_outs
         td_tab.select(fn=on_td_tab_select, inputs=[td_mask_override, td_pr_overrides, td_pr_mtime],
-                      outputs=[td_pr_editing, td_pr_override_btn, td_pr_overrides, td_pr_mtime] + td_pr_outs)
+                      outputs=td_pr_reset_outs)
+        infer_net_outs = [infer_net_state, infer_net_status, infer_net_source, infer_checkpoint_path] + infer_net_boxes
+        infer_reset_outs = ([infer_net_editing, infer_net_override_btn, infer_net_revert_btn, infer_net_overrides,
+                             infer_net_key] + infer_net_outs)
         for btn, j in stage_nav:
             ev = btn.click(fn=lambda j=j: gr.Tabs(selected=stage_ids[j]), outputs=main_tabs)
             if stage_ids[j] == "train":
                 ev.then(fn=on_train_load_td, inputs=[train_data_dir], outputs=[train_td_meta_state, train_td_status])
+            if stage_ids[j] == "inference":
+                ev.then(fn=on_infer_tab_select, inputs=[infer_net_file_path, infer_net_key] + all_fields,
+                        outputs=infer_reset_outs)
             if stage_ids[j] == "training_data":
                 ev.then(fn=on_td_tab_select, inputs=[td_mask_override, td_pr_overrides, td_pr_mtime],
-                        outputs=[td_pr_editing, td_pr_override_btn, td_pr_overrides, td_pr_mtime] + td_pr_outs)
+                        outputs=td_pr_reset_outs)
         td_pr_override_btn.click(fn=on_td_pr_override, inputs=[td_pr_editing, td_mask_override] + td_pr_boxes,
-                                 outputs=[td_pr_editing, td_pr_override_btn, td_pr_overrides] + td_pr_outs)
+                                 outputs=[td_pr_editing, td_pr_override_btn, td_pr_revert_btn, td_pr_overrides] + td_pr_outs)
+        td_pr_revert_btn.click(fn=on_td_pr_revert, inputs=[td_mask_override], outputs=td_pr_reset_outs)
         td_mask_file.upload(
             fn=on_td_mask_upload, inputs=[td_mask_file, td_pr_overrides], outputs=[td_mask_override] + td_pr_outs,
         )
@@ -3005,39 +3145,40 @@ def build_demo() -> gr.Blocks:
             fn=on_td_exp_file_change, inputs=[td_exp_data_file], outputs=[td_sample_status],
         )
         td_sample_btn.click(
-            fn=on_td_sample_frames, inputs=[td_exp_data_file, td_subsample_n],
+            fn=on_td_sample_frames, inputs=[td_exp_data_file, td_subsample_n, u_central],
             outputs=[td_frame_state, td_square_state, td_frame_image, td_sample_status, td_t_slider,
                      td_real_image, td_samples_image, td_sensor_size],
         )
         td_frame_image.select(
             fn=on_td_frame_click, inputs=[td_frame_state, td_t_slider, td_pr_results_state] + all_fields,
             outputs=[td_square_state, td_seed_state, td_view_state, td_frame_image, td_real_image, td_samples_image,
-                     td_sig_min, td_sig_max, td_bg_min, td_bg_max, td_noise_off_min, td_noise_off_max,
-                     td_diag_status],
+                     td_sig_min, td_sig_max, td_bg_min, td_bg_max, td_noise_off_min, td_noise_off_max],
         )
         td_refresh_args = dict(
             fn=on_td_refresh,
             inputs=[td_pr_results_state, td_frame_state, td_square_state, td_seed_state, td_view_state] + all_fields,
-            outputs=[td_samples_image, td_diag_status],
+            outputs=[td_samples_image],
         )
 
-        def on_td_t_change(t, frame_state, square, view):
+        def on_td_t_change(t, frame_state, square, view, central_json):
             if not frame_state:
                 return gr.skip(), gr.skip()
             real = _td_real(frame_state, t, square, view) if square is not None else gr.skip()
-            return _render_td_frame(frame_state, t, square), real
+            return _render_td_frame(frame_state, t, square, central_json), real
 
-        def on_td_canvas_change(frame_state, square, t):
+        def on_td_canvas_change(frame_state, square, t, central_json):
             # the picked square is one training frame; a new canvas size needs a new pick
             if not frame_state or square is None:
-                return (gr.skip(),) * 5
-            return (None, _render_td_frame(frame_state, t, None), None, None,
-                    "Training-frame size changed: click an area on the frame again.")
+                return (gr.skip(),) * 4
+            gr.Info("Training-frame size changed: click an area on the frame again.")
+            return None, _render_td_frame(frame_state, t, None, central_json), None, None
 
-        td_canvas_size.change(fn=on_td_canvas_change, inputs=[td_frame_state, td_square_state, td_t_slider],
-                              outputs=[td_square_state, td_frame_image, td_real_image, td_samples_image, td_diag_status])
-        td_t_slider.release(fn=on_td_t_change, inputs=[td_t_slider, td_frame_state, td_square_state, td_view_state],
+        td_canvas_size.change(fn=on_td_canvas_change, inputs=[td_frame_state, td_square_state, td_t_slider, u_central],
+                              outputs=[td_square_state, td_frame_image, td_real_image, td_samples_image])
+        td_t_slider.release(fn=on_td_t_change, inputs=[td_t_slider, td_frame_state, td_square_state, td_view_state, u_central],
                             outputs=[td_frame_image, td_real_image])
+        u_central.change(fn=on_td_t_change, inputs=[td_t_slider, td_frame_state, td_square_state, td_view_state, u_central],
+                         outputs=[td_frame_image, td_real_image])
         # keep min <= max: only a min moved above its max, or a max moved below its min, drags the other along
         def _td_min_released(lo_val, hi_val):
             return lo_val if lo_val > hi_val else gr.skip()
@@ -3048,6 +3189,7 @@ def build_demo() -> gr.Blocks:
         for lo, hi in [(td_sig_min, td_sig_max), (td_bg_min, td_bg_max), (td_density_min, td_density_max), (td_zmin, td_zmax)]:
             lo.release(fn=_td_min_released, inputs=[lo, hi], outputs=[hi]).then(**td_refresh_args)
             hi.release(fn=_td_max_released, inputs=[lo, hi], outputs=[lo]).then(**td_refresh_args)
+        td_nfp_training.release(**td_refresh_args)
         td_simulate_btn.click(
             fn=on_td_simulate,
             inputs=[td_pr_results_state, td_out_dir, td_n_ims, td_frame_state, td_sensor_size] + all_fields,
@@ -3073,13 +3215,25 @@ def build_demo() -> gr.Blocks:
         # edits only), not .change(), so loading a saved Config -- which sets td_exp_data_file
         # programmatically -- doesn't cascade and clobber a separately-loaded inference value.
         td_exp_data_file.input(fn=lambda v: v, inputs=[td_exp_data_file], outputs=[infer_exp_data_file])
-        infer_load_td_btn.click(fn=on_infer_load_td, inputs=[infer_training_data_dir], outputs=[infer_td_meta_state, infer_td_status])
+        infer_tab.select(fn=on_infer_tab_select, inputs=[infer_net_file_path, infer_net_key] + all_fields,
+                         outputs=infer_reset_outs)
+        infer_net_override_btn.click(
+            fn=on_infer_net_override, inputs=[infer_net_editing, infer_net_state] + infer_net_boxes + all_fields,
+            outputs=[infer_net_editing, infer_net_override_btn, infer_net_revert_btn, infer_net_overrides] + infer_net_outs)
+        infer_net_revert_btn.click(fn=lambda fp, *v: _infer_net_reset(fp, v),
+                                   inputs=[infer_net_file_path] + all_fields, outputs=infer_reset_outs)
+        infer_net_file.upload(fn=on_infer_net_upload, inputs=[infer_net_file] + all_fields,
+                              outputs=[infer_net_file_path] + infer_reset_outs)
+        infer_net_file.clear(fn=lambda *v: ("",) + _infer_net_reset("", v), inputs=all_fields,
+                             outputs=[infer_net_file_path] + infer_reset_outs)
+        infer_net_trained_btn.click(fn=on_infer_use_trained, inputs=all_fields,
+                                    outputs=[infer_net_file, infer_net_file_path] + infer_reset_outs)
         infer_update_preview_btn.click(
-            fn=on_infer_preview, inputs=[infer_td_meta_state, infer_preview_frame_index] + all_fields,
+            fn=on_infer_preview, inputs=[infer_net_state, infer_preview_frame_index] + all_fields,
             outputs=[infer_preview_plot, infer_preview_status],
         )
         infer_start_btn.click(
-            fn=on_infer_start, inputs=[infer_td_meta_state] + all_fields,
+            fn=on_infer_start, inputs=[infer_net_state] + all_fields,
             outputs=[infer_log_out, infer_live_plot, infer_summary, infer_start_btn, infer_stop_btn],
         )
         infer_stop_btn.click(fn=on_infer_stop, outputs=infer_stop_btn)

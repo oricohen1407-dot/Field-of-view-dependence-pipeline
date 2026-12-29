@@ -280,21 +280,32 @@ class Config:
         )
         return param_dict, training_dict
 
-    def generate_inference_dict(self, td_metadata: dict) -> tuple[dict, dict]:
+    def generate_inference_dict(self, net: dict) -> tuple[dict, dict]:
         """
-        td_metadata: the dict returned by app_utils.load_training_data_metadata(), i.e.
-        {'param_dict': <param.pickle contents>, 'labels': <y.pickle contents>} -- the
-        checkpoint itself carries no physics metadata, only net/state_dict/resume bookkeeping.
-        Returns (param_dict, inference_dict), mirroring generate_training_run_dict's shape.
+        net: {'path', 'D', 'us_factor', 'zmin', 'zmax', 'tile_px', 'blob_r', 'blob_sigma'} -- the
+        network file and the settings shown in the Inference tab. Pixel size and camera baseline
+        come from the current settings. Returns (param_dict, inference_dict).
         """
         from DS3Dplus.ds3d_utils import select_device
 
-        r = self.inference_run
-        param_dict = dict(td_metadata['param_dict'])   # copy -- never mutate the cached metadata
-        param_dict['device'] = select_device() if r.device == "auto" else r.device
-        param_dict['threshold'] = r.threshold
+        r, t = self.inference_run, self.training
+        zmin, zmax = float(net['zmin']), float(net['zmax'])
+        if zmax <= zmin:
+            raise ValueError(f"Z max ({zmax}) must be greater than Z min ({zmin}).")
+        tile, blob_r, D, us = int(net['tile_px']), int(net['blob_r']), int(net['D']), int(net['us_factor'])
+        if tile < 1 or blob_r < 1:
+            raise ValueError("Tile size and blob radius must be at least 1.")
+        param_dict = {
+            'device': select_device() if r.device == "auto" else r.device,
+            'threshold': r.threshold,
+            'H': tile, 'W': tile, 'D': D, 'us_factor': us,
+            'vs_xy': self.user.ps_camera / self.user.M / us, 'vs_z': (zmax - zmin) / D,
+            'zrange': (zmin, zmax),
+            'blob_r': blob_r, 'blob_sigma': float(net['blob_sigma']),
+            'noise_offset_range': tuple(float(x) for x in t.noise_offset_range.split(',')),
+        }
         inference_dict = dict(
-            checkpoint_path=r.checkpoint_path, experimental_data_file=r.experimental_data_file,
+            checkpoint_path=net['path'], experimental_data_file=r.experimental_data_file,
             output_dir=r.output_dir, center_fraction=r.center_fraction,
             save_chunk_frames=r.save_chunk_frames, preview_frame_index=r.preview_frame_index,
             live_viz_every_frames=r.live_viz_every_frames,

@@ -233,3 +233,4 @@ config.json
 # Launcher
 launcher.json
 starting_masks/
+imported_nets/

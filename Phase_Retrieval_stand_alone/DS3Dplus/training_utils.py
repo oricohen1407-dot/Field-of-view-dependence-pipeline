@@ -157,6 +157,7 @@ class Trainer(abc.ABC):
                     'file_name': checkpoints.get('file_name', None),
                     'last_file_name': checkpoints.get('last_file_name', None),
                     'note': checkpoints.get('note', ''),
+                    'net_settings': checkpoints.get('net_settings', None),
                 }
 
                 if torch.cuda.is_available():

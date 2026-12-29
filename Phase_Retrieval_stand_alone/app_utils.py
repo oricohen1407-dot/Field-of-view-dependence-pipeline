@@ -1089,6 +1089,26 @@ def load_inference_checkpoint(checkpoint_path: str, device: str):
     return net
 
 
+def read_net_file(checkpoint_path: str) -> dict:
+    """{'D', 'us_factor', 'settings'}: the z slices and up-sampling fixed by the net, and the
+    settings saved with it (None for nets saved before they were stored)."""
+    checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    net = checkpoint.get('net') if isinstance(checkpoint, dict) else None
+    if net is None:
+        raise ValueError(f"{os.path.basename(checkpoint_path)} isn't a network file saved by the Train Model step.")
+    return {'D': int(net.layer10.out_channels), 'us_factor': int(net.us_factor),
+            'settings': checkpoint.get('net_settings')}
+
+
+def newest_trained_net(checkpoint_dir: str):
+    """Newest best-network file (net_*.pt, not last_net_*.pt) in checkpoint_dir, or None."""
+    if not checkpoint_dir or not os.path.isdir(checkpoint_dir):
+        return None
+    nets = [os.path.join(checkpoint_dir, f) for f in os.listdir(checkpoint_dir)
+            if f.startswith('net_') and f.endswith('.pt')]
+    return max(nets, key=os.path.getmtime) if nets else None
+
+
 def _tile_starts_1d(length: int, patch: int, stride: int) -> list:
     """Sliding-window tile start positions along one axis, root's own construction (ported
     as-is) plus one guard root lacks: raise instead of silently producing an invalid range."""
@@ -2002,6 +2022,9 @@ def train_model(param_dict: dict, training_dict: dict, live_box: dict = None, st
         file_name=best_file_path, last_file_name=last_file_path,
         net=Net(D=D, us_factor=us_factor, maxv=maxv), state_dict=None,
         note='resume-capable checkpoint',
+        net_settings=dict(zmin=float(param_dict['zrange'][0]), zmax=float(param_dict['zrange'][1]),
+                          tile_px=int(param_dict['H']), blob_r=int(param_dict['blob_r']),
+                          blob_sigma=float(param_dict['blob_sigma'])),
     )
 
     # frames for the live monitor's sample panel; train frames if there is no validation split

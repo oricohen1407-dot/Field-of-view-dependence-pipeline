@@ -66,10 +66,29 @@ If double-clicking opens the file in an editor instead of running it:
 - **Linux:** make it executable once (`chmod +x setup_env.pyw start_server.pyw`), then
   right-click > *Run as a Program*, or run it from a terminal: `python3 start_server.pyw`.
 
-**Without the launchers** (terminal only, e.g. over SSH): activate
-`Phase_Retrieval_stand_alone/.venv` (or the short-path environment, if setup created one), then from `Phase_Retrieval_stand_alone/` run
-`python main.py --host <ip> --port <port>`. Use `--no-gui` to run PSF characterization
-headlessly instead (edit the `cfg = Config(...)` block in `main.py` first).
+**Without the launchers** (terminal only, e.g. a Linux machine over SSH with no desktop;
+tkinter is not needed): set up once from the repo root,
+
+```bash
+sudo apt install python3-venv          # Debian/Ubuntu, if venv is missing
+python3 -m venv Phase_Retrieval_stand_alone/.venv
+source Phase_Retrieval_stand_alone/.venv/bin/activate
+pip install --upgrade pip
+pip install -r Phase_Retrieval_stand_alone/requirements.txt   # or requirements-py310-cu113.txt for CUDA 11.3
+```
+
+then start the server each time with
+
+```bash
+source Phase_Retrieval_stand_alone/.venv/bin/activate
+cd Phase_Retrieval_stand_alone
+python main.py --host 0.0.0.0 --port 7860
+```
+
+and open `http://<server-ip>:7860` in a browser on any computer that can reach the server
+(`Ctrl+C` stops it). On Windows, activate with `Phase_Retrieval_stand_alone\.venv\Scripts\activate`
+(or the short-path environment, if setup created one). Use `--no-gui` to run PSF
+characterization headlessly instead (edit the `cfg = Config(...)` block in `main.py` first).
 
 ### Demo: try the full pipeline on the included data
 
@@ -107,8 +126,11 @@ emission, 0.2 µm z-steps), so you only need to point the GUI at the files:
    no-emitter region and then a bright emitter on a frame. Click **Update Preview** to check the
    simulated frames, then **Simulate Training Data**.
 5. **Train Model:** click **Load Training Data**, then **Train Model**.
-6. **Inference:** click **Load Training Data** (the experimental data field is pre-filled with the same folder), and click
-   **Run Inference** to localize the emitters in the 50 frames.
+6. **Inference:** the experimental data field is pre-filled with the same folder, and the best
+   network from the Train Model step loads automatically along with its settings (z-range, tile size,
+   blob radius/sigma). To run a different, existing network instead, browse for its `.pt` file under
+   **Use a different network (optional)**. Click **Run Inference** to localize the emitters in the
+   50 frames.
 
 > The sections below describe the repository's original, older `main.py`-driven
 > pipeline at the repo root (edit `main.py` directly, no GUI/launchers). It's kept
