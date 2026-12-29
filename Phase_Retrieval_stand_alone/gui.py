@@ -140,6 +140,9 @@ CRITICAL_CSS = """
 .confirm-btn:hover {
     background: rgba(92, 184, 92, 0.30) !important;
 }
+.status-ok textarea, .status-ok input {
+    color: #2e7d32 !important;
+}
 .clear-btn {
     background: rgba(217, 83, 79, 0.12) !important;
     border: 1px solid rgba(217, 83, 79, 0.45) !important;
@@ -560,6 +563,16 @@ def _style_train_axis(ax, title, xlabel=None, ylabel=None):
     ax.set_axisbelow(True)
 
 
+def _fmt_num(v):
+    """Readable number: 12,000 / 845.3 / 0.005 / 3.2e-06."""
+    a = abs(v)
+    if a >= 1000:
+        return f"{v:,.0f}"
+    if a >= 1e-3 or a == 0:
+        return f"{v:.4g}"
+    return f"{v:.2g}"
+
+
 def _train_yscale(ax, values):
     """Log scale only when the values span >20x; plain numbers otherwise (no 2.2x10^3-style ticks)."""
     from matplotlib.ticker import FuncFormatter
@@ -567,7 +580,7 @@ def _train_yscale(ax, values):
     if v and max(v) / min(v) > 20:
         ax.set_yscale("log")
         return "log scale"
-    ax.yaxis.set_major_formatter(FuncFormatter(lambda y, _: f"{y:.4g}"))
+    ax.yaxis.set_major_formatter(FuncFormatter(lambda y, _: _fmt_num(y)))
     return None
 
 
@@ -592,9 +605,11 @@ def _build_train_live_figure(live_box: dict):
     ax_loss, ax_lr, ax_info = fig.add_subplot(gs[0, 0]), fig.add_subplot(gs[0, 1]), fig.add_subplot(gs[0, 3])
 
     x = list(range(1, len(train_hist) + 1))
-    ax_loss.plot(x, train_hist, color=_TR_TRAIN, linewidth=2, label="Training")
+    # markers so a single epoch is visible (a one-point line draws nothing)
+    ax_loss.plot(x, train_hist, color=_TR_TRAIN, linewidth=2, marker="o", markersize=3.5, label="Training")
     if test_hist:
-        ax_loss.plot(x[:len(test_hist)], test_hist, color=_TR_VAL, linewidth=2, label="Validation")
+        ax_loss.plot(x[:len(test_hist)], test_hist, color=_TR_VAL, linewidth=2, marker="o", markersize=3.5,
+                     label="Validation")
         best_i = int(np.argmin(test_hist))
         ax_loss.axvline(best_i + 1, color=_TR_MUTED, linestyle="--", linewidth=1)
         ax_loss.plot(best_i + 1, test_hist[best_i], "o", color=_TR_VAL, markersize=7,
@@ -604,7 +619,11 @@ def _build_train_live_figure(live_box: dict):
     _style_train_axis(ax_loss, "Loss", "Epoch", f"Loss ({scale})" if scale else "Loss")
     ax_loss.legend(fontsize=8, frameon=False, loc="best")
 
-    ax_lr.plot(x[:len(lr_hist)], lr_hist, color=_TR_LR, linewidth=2, drawstyle="steps-post")
+    ax_lr.plot(x[:len(lr_hist)], lr_hist, color=_TR_LR, linewidth=2, drawstyle="steps-post", marker="o", markersize=3.5)
+    for ax in (ax_loss, ax_lr):
+        ax.set_xlim(0.5, max(len(x), 1) + 0.5)
+        if len(x) <= 10:
+            ax.set_xticks(range(1, max(len(x), 1) + 1))  # MaxNLocator falls back to fractions on short ranges
     scale = _train_yscale(ax_lr, lr_hist)
     ax_lr.xaxis.set_major_locator(MaxNLocator(integer=True))
     _style_train_axis(ax_lr, "Learning rate", "Epoch", f"Learning rate ({scale})" if scale else "Learning rate")
@@ -617,8 +636,8 @@ def _build_train_live_figure(live_box: dict):
     rows = [("Epoch", f"{epoch} / {total_epochs}"),
             ("Elapsed", _fmt_hms(live_box.get('elapsed_s', 0))),
             ("Remaining", _fmt_hms(live_box.get('eta_s', 0))),
-            ("Current validation loss", f"{test_hist[-1]:.4g}" if test_hist else "–"),
-            ("Best validation loss", f"{best_metric:.4g}" if best_metric is not None else "–"),
+            ("Current validation loss", _fmt_num(test_hist[-1]) if test_hist else "–"),
+            ("Best validation loss", _fmt_num(best_metric) if best_metric is not None else "–"),
             ("Epochs without improvement", f"{no_improve} / {early_stop}" if early_stop else f"{no_improve}")]
     for k, (label, value) in enumerate(rows):
         yk = 0.72 - k * 0.13
@@ -629,8 +648,48 @@ def _build_train_live_figure(live_box: dict):
     return fig
 
 
-_TR_PURPLE = np.array([168, 85, 247], np.float32)
+_TR_PURPLE = np.array([110, 30, 170], np.float32)
 _TR_RING = np.array([34, 197, 94], np.uint8)
+
+
+class _TrainLogFilter:
+    """Keeps the training log readable: drops per-batch progress-bar redraws (the epoch bar shows
+    those), per-epoch checkpoint/separator noise and repeated dataset banners."""
+    DROP = ("train_batch", "test_batch", "(Avg. Loss", "--- EPOCH", "*** Saved LAST", "*** Saved BEST",
+            "[memmap] packing", "[TRAIN] camera_size_px", "[TRAIN] tile_grid", "[TRAIN] use_memmap",
+            "Volume2XYZ zrange")
+
+    def __init__(self):
+        self.buf, self.lines = "", []
+
+    def feed(self, chunk):
+        self.buf += chunk
+        *done, self.buf = self.buf.split("\n")
+        for line in done:
+            line = line.split("\r")[-1].strip()  # a progress bar redraws its line with \r
+            if line and not line.startswith(self.DROP) and "it/s]" not in line:
+                self.lines.append(line)
+        return "\n".join(self.lines)
+
+
+def _fig_to_rgb(fig):
+    if fig is None:
+        return None
+    fig.canvas.draw()
+    return np.asarray(fig.canvas.buffer_rgba())[..., :3].copy()
+
+
+def _train_batch_bar(live_box: dict, finished: bool = False):
+    """Progress within the current epoch: training batches, then validation batches."""
+    total = live_box.get('total_epochs', 0)
+    if finished:
+        return _td_progress_html(live_box.get("epoch", 0), total or 1, f"Ended after {live_box.get('epoch', 0)} / {total} epochs")
+    prog = live_box.get('batch_progress')
+    if prog is None:
+        return _td_progress_html(0, 1, "Preparing training data …")
+    phase, done, n, ep = prog
+    what = "training" if phase == "train" else "validation"
+    return _td_progress_html(done, n, f"Epoch {ep} / {total}: {what} batch {done} / {n}")
 
 
 def _train_sample_panel(live_box: dict, with_prediction: bool):
@@ -800,6 +859,13 @@ _PENDING_BOX_COLOR = (255, 40, 40)     # red — current unconfirmed click
 _CONFIRMED_BOX_COLOR = (255, 230, 0)   # yellow — already-saved OFF-axis emitter crops
 _ONAXIS_BOX_COLOR = (60, 220, 90)      # green — the on-axis (central) emitter crop, distinct from off-axis
 _BOX_THICKNESS = 2
+
+
+def _td_progress_html(done, total, text):
+    pct = 100.0 * done / total if total else 0.0
+    return (f'<div style="margin:6px 0"><div style="height:14px;border-radius:7px;background:#e5e7eb;overflow:hidden">'
+            f'<div style="height:100%;width:{pct:.1f}%;background:#2563eb;transition:width .3s"></div></div>'
+            f'<div style="font-size:0.9rem;margin-top:4px">{text}</div></div>')
 
 
 def _td_slider_range(lo_val, hi_val, default_max, step):
@@ -1332,7 +1398,6 @@ def build_demo() -> gr.Blocks:
                                 folder_upload = gr.File(
                                     label="Browse for calibration data folder (.tif / .tiff only)",
                                     file_count="directory",
-                                    file_types=[".tif", ".tiff"],  # other files in the folder are skipped
                                 )
                                 with gr.Column():
                                     onaxis_picker = gr.Dropdown(
@@ -1595,13 +1660,14 @@ def build_demo() -> gr.Blocks:
                 with gr.Row(equal_height=True):
                     td_simulate_btn = gr.Button("Simulate Training Data", variant="primary")
                     td_stop_btn = gr.Button("Stop", variant="stop", interactive=False)
-                td_log_out = gr.Textbox(label="Output Log", lines=15, interactive=False)
+                td_progress = gr.HTML(_td_progress_html(0, 0, "Not started"))
+                td_log_out = gr.Textbox(label="Output Log", lines=5, max_lines=5, interactive=False)
 
                 _stage_nav(2)
 
             with gr.Tab("Train Model", id="train") as train_tab:
                 gr.Markdown("### 1. Training Data\n"
-                            "The training data from the previous step loads automatically when this tab opens.")
+                            "The training data from the previous step loads automatically.")
                 train_td_status = gr.Textbox(show_label=False, interactive=False)
                 train_td_meta_state = gr.State(None)
                 with gr.Accordion("Load training data from a different folder (optional)", open=False):
@@ -1651,7 +1717,9 @@ def build_demo() -> gr.Blocks:
                     train_stop_btn = gr.Button("Stop", variant="stop", interactive=False)
 
                 gr.Markdown("**Live training monitor**")
-                train_live_plot = gr.Plot(show_label=False)
+                train_epoch_bar = gr.HTML(_td_progress_html(0, 0, "Not started"))
+                # an Image, not gr.Plot: in this tab a streamed gr.Plot stays blank until the run ends
+                train_live_plot = gr.Image(show_label=False, interactive=False, buttons=[], elem_id="train_graphs")
                 train_sample_image = gr.Image(label="Sample frame (appears after the first epoch)",
                                               interactive=False, buttons=[], elem_id="train_sample", height=520)
                 train_summary = gr.Textbox(
@@ -1784,15 +1852,18 @@ def build_demo() -> gr.Blocks:
 
         # ── Handlers ─────────────────────────────────────────────────────────
 
+        def _scan_status(msg, ok=False):
+            return gr.update(value=msg, elem_classes=["status-ok"] if ok else [])
+
         def scan_folder_handler(file_paths):
             if not file_paths:
-                return gr.skip(), gr.skip(), gr.skip(), gr.skip(), "No folder selected."
+                return gr.skip(), gr.skip(), gr.skip(), gr.skip(), _scan_status("No folder selected.")
             tif_paths = [f for f in file_paths if str(f).lower().endswith((".tif", ".tiff"))]
             if not tif_paths:
-                return gr.skip(), gr.skip(), gr.skip(), gr.skip(), "No .tif files found in the selected folder."
+                return gr.skip(), gr.skip(), gr.skip(), gr.skip(), _scan_status("No .tif files found in the selected folder.")
             empty = [os.path.basename(f) for f in tif_paths if os.path.getsize(f) == 0]
             if empty:
-                return gr.skip(), gr.skip(), gr.skip(), gr.skip(), (
+                return gr.skip(), gr.skip(), gr.skip(), gr.skip(), _scan_status(
                     f"ERROR: {len(empty)} file(s) arrived empty ({', '.join(empty)}). The browser can't read "
                     "files whose full path is longer than 260 characters -- move or rename the folder to a "
                     "shorter path and browse again.")
@@ -1820,7 +1891,7 @@ def build_demo() -> gr.Blocks:
                 folder, "\n".join(names),
                 gr.update(choices=names, value=None),
                 coord_update,
-                f"Found {len(names)} .tif file(s) in {folder}.{warn}",
+                _scan_status(f"Found {len(names)} .tif file(s) in {folder}.{warn}"),
             )
 
         def move_onaxis_handler(selected, offaxis_text, offaxis_coord_text):
@@ -1828,10 +1899,10 @@ def build_demo() -> gr.Blocks:
             # from the filenames below (see the comment on coord_update), never taken from
             # whatever this textbox currently holds -- see the fix note just below for why.
             if not selected:
-                return gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(), "Pick a file from the dropdown first."
+                return gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(), _scan_status("Pick a file from the dropdown first.")
             lines = [ln.strip() for ln in str(offaxis_text).strip().split("\n") if ln.strip()]
             if selected not in lines:
-                return gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(), f"'{selected}' is not in the off-axis list."
+                return gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(), _scan_status(f"'{selected}' is not in the off-axis list.")
             lines.remove(selected)
 
             # Re-derive the off-axis coordinate list straight from the remaining filenames,
@@ -1860,7 +1931,7 @@ def build_demo() -> gr.Blocks:
             return (
                 selected, "\n".join(lines), gr.update(choices=lines, value=None),
                 central_update, coord_update,
-                f"Moved '{selected}' to the central-bead field.{warn}",
+                _scan_status(f"Moved '{selected}' to the central-bead field.{warn}", ok=not warn),
             )
 
         # ── Calibration Setup handlers (click-to-crop emitter picker) ──────────
@@ -2234,7 +2305,7 @@ def build_demo() -> gr.Blocks:
                     last_seen_version = version
                     plot_update = _build_live_figure(live_box)
                 else:
-                    plot_update = gr.skip()
+                    plot_update = gr.update()  # gr.skip() keeps a Plot blank while the event streams
                 # once Stop has been clicked, stop_handler already set the "Stopping…" label —
                 # keep the button disabled (don't touch its value) instead of re-enabling it
                 stop_btn_update = gr.skip() if stop_event.is_set() else gr.update(interactive=True)
@@ -2254,7 +2325,7 @@ def build_demo() -> gr.Blocks:
             if version != last_seen_version:
                 plot_update = _build_live_figure(live_box)
             else:
-                plot_update = gr.skip()
+                plot_update = gr.update()  # gr.skip() keeps a Plot blank while the event streams
 
             _run_state["stop_event"] = None
             log += "\n\n--- DONE ---" if run_error[0] is None else f"\n\n--- FAILED: {run_error[0]} ---"
@@ -2469,24 +2540,24 @@ def build_demo() -> gr.Blocks:
                 # guard for why (this branch also fires when a DIFFERENT tab is the busy one).
                 yield ("[ERROR] Another run (Phase Retrieval, Generate Training Data, or Train Model) "
                        "is already in progress.",
-                       gr.skip(), gr.skip())
+                       gr.skip(), gr.skip(), gr.skip())
                 return
             if pr_results is None:
                 _td_run_state["busy"] = False
-                yield "[ERROR] Load Phase Retrieval Results first.", gr.update(interactive=True), gr.update(interactive=False)
+                yield "[ERROR] Load Phase Retrieval Results first.", gr.update(interactive=True), gr.update(interactive=False), gr.skip()
                 return
             full_fov = _full_fov_from_frame_state(frame_state) or (int(sensor_size) if sensor_size else None)
             if not full_fov:
                 _td_run_state["busy"] = False
                 yield ("[ERROR] Sample experiment frames (section 2) or enter the camera sensor size (section 3) first.",
-                       gr.update(interactive=True), gr.update(interactive=False))
+                       gr.update(interactive=True), gr.update(interactive=False), gr.skip())
                 return
             try:
                 cfg = fields_to_config(*vals)
                 param_dict = cfg.generate_training_param_dict(pr_results, full_fov)
             except Exception as exc:
                 _td_run_state["busy"] = False
-                yield f"[CONFIG ERROR] {exc}", gr.update(interactive=True), gr.update(interactive=False)
+                yield f"[CONFIG ERROR] {exc}", gr.update(interactive=True), gr.update(interactive=False), gr.skip()
                 return
 
             q: queue.SimpleQueue = queue.SimpleQueue()
@@ -2510,23 +2581,49 @@ def build_demo() -> gr.Blocks:
 
             threading.Thread(target=_worker, daemon=True).start()
 
-            log = ""
+            # progress lines drive the bar; the log keeps only the clearing / saving / error lines
+            buf, kept, done_n, total = "", [], 0, int(n_ims)
+            t_start = time.time()
+
+            def _consume(chunk):
+                nonlocal buf, done_n
+                buf += chunk
+                *lines, buf = buf.split("\n")
+                for line in lines:
+                    m = re.search(r"\[TD\] training image \[(\d+) / (\d+)\]", line)
+                    if m:
+                        done_n = int(m.group(1))
+                    elif line.startswith(("[TD]", "[EXCEPTION]")) or "Error" in line:
+                        kept.append(line.strip())
+
+            def _bar(label=None):
+                el = time.time() - t_start
+                eta = el / done_n * (total - done_n) if done_n else None
+                text = label or (f"{done_n} / {total} frames, elapsed {_fmt_hms(el)}"
+                                 + (f", about {_fmt_hms(eta)} left" if eta is not None else ""))
+                return _td_progress_html(done_n, total, text)
+
             while True:
                 try:
-                    chunk = q.get(timeout=0.2)
-                    log += chunk
+                    _consume(q.get(timeout=0.2))
                 except queue.Empty:
                     if done_evt.is_set():
                         break
                 stop_btn_update = gr.skip() if stop_event.is_set() else gr.update(interactive=True)
-                yield log, gr.update(interactive=False), stop_btn_update
+                yield "\n".join(kept), gr.update(interactive=False), stop_btn_update, _bar()
 
             while not q.empty():
-                log += q.get_nowait()
+                _consume(q.get_nowait())
+            _consume("\n")
 
             _td_run_state["stop_event"] = None
-            log += "\n\n--- DONE ---" if run_error[0] is None else f"\n\n--- FAILED: {run_error[0]} ---"
-            yield log, gr.update(interactive=True), gr.update(value="Stop", interactive=False)
+            if run_error[0] is None:
+                kept.append("--- DONE ---")
+                final = _bar(f"Done: {done_n} / {total} frames in {_fmt_hms(time.time() - t_start)}")
+            else:
+                kept.append(f"--- FAILED: {run_error[0]} ---")
+                final = _bar(f"Failed after {done_n} / {total} frames")
+            yield "\n".join(kept), gr.update(interactive=True), gr.update(value="Stop", interactive=False), final
 
         def on_td_stop():
             if _td_run_state["stop_event"] is not None:
@@ -2547,8 +2644,8 @@ def build_demo() -> gr.Blocks:
                                "output is fine, not just the one just generated in this session), "
                                "or run Generate Training Data first.")
             n_frames = len(meta["labels"]) - len(app_utils._TRAINING_DATA_LABEL_METADATA_KEYS)
-            D, HH, WW = meta["labels"]["volume_size"]
-            status = f"Loaded {max(n_frames, 0)} frame(s). Volume size (D,H,W) = ({D},{HH},{WW})."
+            fh, fw = meta["labels"].get("camera_size_px") or (meta["param_dict"]["H"], meta["param_dict"]["W"])
+            status = f"Loaded {max(n_frames, 0)} frame(s) of {fh}×{fw} px with their true emitter positions."
             try:
                 data_warnings = app_utils.check_training_data_folder(str(training_data_dir), meta)
             except Exception as exc:
@@ -2570,12 +2667,12 @@ def build_demo() -> gr.Blocks:
                 # guard for why (this branch also fires when a DIFFERENT tab is the busy one).
                 yield ("[ERROR] Another run (Phase Retrieval, Generate Training Data, or Train Model) "
                        "is already in progress.", gr.skip(), gr.skip(),
-                       gr.skip(), gr.skip(), gr.skip())
+                       gr.skip(), gr.skip(), gr.skip(), gr.skip())
                 return
             if td_meta is None:
                 _train_run_state["busy"] = False
                 yield ("[ERROR] Load Training Data first.", gr.skip(), gr.skip(),
-                       gr.update(interactive=True), gr.update(interactive=False), gr.skip())
+                       gr.update(interactive=True), gr.update(interactive=False), gr.skip(), gr.skip())
                 return
             try:
                 cfg = fields_to_config(*vals)
@@ -2583,7 +2680,7 @@ def build_demo() -> gr.Blocks:
             except Exception as exc:
                 _train_run_state["busy"] = False
                 yield (f"[CONFIG ERROR] {exc}", gr.skip(), gr.skip(),
-                       gr.update(interactive=True), gr.update(interactive=False), gr.skip())
+                       gr.update(interactive=True), gr.update(interactive=False), gr.skip(), gr.skip())
                 return
 
             q: queue.SimpleQueue = queue.SimpleQueue()
@@ -2609,13 +2706,13 @@ def build_demo() -> gr.Blocks:
 
             threading.Thread(target=_worker, daemon=True).start()
 
+            log_filter = _TrainLogFilter()
             log = ""
             last_seen_version = 0
             last_panel = None  # (version, phase) last shown
             while True:
                 try:
-                    chunk = q.get(timeout=0.2)
-                    log += chunk
+                    log = log_filter.feed(q.get(timeout=0.2))
                 except queue.Empty:
                     if done_evt.is_set():
                         break
@@ -2623,24 +2720,26 @@ def build_demo() -> gr.Blocks:
                 version = live_box.get("version", 0)
                 if version != last_seen_version:
                     last_seen_version = version
-                    plot_update = _build_train_live_figure(live_box)
+                    plot_update = _fig_to_rgb(_build_train_live_figure(live_box))
                 else:
-                    plot_update = gr.skip()
-                # sample panel: input frame, then input + predicted PSFs, alternating every second
-                phase = int(time.time()) % 2
-                panel_update = gr.skip()
+                    plot_update = gr.update()  # gr.skip() keeps a Plot blank while the event streams
+                # sample panel: input frame, then input + predicted PSFs, alternating every 2 seconds
+                phase = int(time.time() / 2) % 2
+                panel_update = gr.update()  # gr.skip() keeps a Plot blank while the event streams
                 if "input_frame" in live_box and last_panel != (version, phase):
                     last_panel = (version, phase)
                     img, cap = _train_sample_panel(live_box, with_prediction=bool(phase))
                     panel_update = gr.update(value=img, label=cap)
                 stop_btn_update = gr.skip() if stop_event.is_set() else gr.update(interactive=True)
-                yield log, plot_update, gr.skip(), gr.update(interactive=False), stop_btn_update, panel_update
+                yield (log, plot_update, gr.skip(), gr.update(interactive=False), stop_btn_update, panel_update,
+                       _train_batch_bar(live_box))
 
             while not q.empty():
-                log += q.get_nowait()
+                log = log_filter.feed(q.get_nowait())
+            log = log_filter.feed("\n")
 
             version = live_box.get("version", 0)
-            plot_update = _build_train_live_figure(live_box) if version != last_seen_version else gr.skip()
+            plot_update = _fig_to_rgb(_build_train_live_figure(live_box)) if version != last_seen_version else gr.skip()
 
             _train_run_state["stop_event"] = None
             log += "\n\n--- DONE ---" if run_error[0] is None else f"\n\n--- FAILED: {run_error[0]} ---"
@@ -2648,7 +2747,8 @@ def build_demo() -> gr.Blocks:
             img, cap = _train_sample_panel(live_box, with_prediction=True)
             yield (log, plot_update, summary,
                    gr.update(interactive=True), gr.update(value="Stop", interactive=False),
-                   gr.update(value=img, label=cap) if img is not None else gr.skip())
+                   gr.update(value=img, label=cap) if img is not None else gr.skip(),
+                   _train_batch_bar(live_box, finished=True))
 
         def on_train_stop():
             if _train_run_state["stop_event"] is not None:
@@ -2748,7 +2848,7 @@ def build_demo() -> gr.Blocks:
                     last_seen_version = version
                     plot_update = _build_inference_live_figure(live_box)
                 else:
-                    plot_update = gr.skip()
+                    plot_update = gr.update()  # gr.skip() keeps a Plot blank while the event streams
                 stop_btn_update = gr.skip() if stop_event.is_set() else gr.update(interactive=True)
                 yield log, plot_update, gr.skip(), gr.update(interactive=False), stop_btn_update
 
@@ -2777,7 +2877,21 @@ def build_demo() -> gr.Blocks:
                 gr.Info("Stop requested — finishing the current frame and flushing buffered detections.", duration=6)
             return gr.update(value="⏳ Stopping…", interactive=False)
 
+        def on_folder_skip_non_tiffs(file_paths):
+            # Gradio's own file_types filter reports skipped files as errors; skip them here with an info note
+            if not file_paths:
+                return gr.skip()
+            tifs = [f for f in file_paths if str(f).lower().endswith((".tif", ".tiff"))]
+            skipped = [os.path.basename(f) for f in file_paths if f not in tifs]
+            if not skipped or not tifs:
+                return gr.skip()
+            gr.Info(f"Skipped {len(skipped)} non-TIFF file(s): {', '.join(skipped[:5])}"
+                    + (" ..." if len(skipped) > 5 else ""))
+            return tifs
+
         folder_upload.upload(
+            fn=on_folder_skip_non_tiffs, inputs=[folder_upload], outputs=[folder_upload],
+        ).then(
             fn=scan_folder_handler, inputs=[folder_upload],
             outputs=[u_calib_root_dir, u_offax_files, onaxis_picker, u_offax_coord, scan_status],
         )
@@ -2937,7 +3051,7 @@ def build_demo() -> gr.Blocks:
         td_simulate_btn.click(
             fn=on_td_simulate,
             inputs=[td_pr_results_state, td_out_dir, td_n_ims, td_frame_state, td_sensor_size] + all_fields,
-            outputs=[td_log_out, td_simulate_btn, td_stop_btn],
+            outputs=[td_log_out, td_simulate_btn, td_stop_btn, td_progress],
         )
         td_stop_btn.click(fn=on_td_stop, outputs=td_stop_btn)
         # Train Model's training-data-folder field auto-populates from Generate Training Data's
@@ -2948,7 +3062,8 @@ def build_demo() -> gr.Blocks:
         train_tab.select(fn=on_train_load_td, inputs=[train_data_dir], outputs=[train_td_meta_state, train_td_status])
         train_start_btn.click(
             fn=on_train_start, inputs=[train_td_meta_state] + all_fields,
-            outputs=[train_log_out, train_live_plot, train_summary, train_start_btn, train_stop_btn, train_sample_image],
+            outputs=[train_log_out, train_live_plot, train_summary, train_start_btn, train_stop_btn, train_sample_image,
+                     train_epoch_bar],
         )
         train_stop_btn.click(fn=on_train_stop, outputs=train_stop_btn)
 

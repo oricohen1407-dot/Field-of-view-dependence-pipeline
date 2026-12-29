@@ -302,7 +302,8 @@ class Trainer(abc.ABC):
         :return: An EpochResult for the epoch.
         """
         self.model.train(True)  # from nn.Module. To do so, some layers, like dropout, know of their mode switching
-        return self._foreach_batch(dl_train, self.train_batch, kw['verbose'])
+        return self._foreach_batch(dl_train, self.train_batch, kw['verbose'],
+                                   progress_fn=self._batch_progress("train"))
 
     def test_epoch(self, dl_test: DataLoader, **kw) -> EpochResult:
         """
@@ -312,7 +313,13 @@ class Trainer(abc.ABC):
         :return: An EpochResult for the epoch.
         """
         self.model.train(False)  # set evaluation (test) mode
-        return self._foreach_batch(dl_test, self.test_batch, kw['verbose'])
+        return self._foreach_batch(dl_test, self.test_batch, kw['verbose'],
+                                   progress_fn=self._batch_progress("validate"))
+
+    def _batch_progress(self, phase):
+        """Per-batch callback(done, total) from the optional batch_progress_fn(phase, done, total) attribute."""
+        fn = getattr(self, "batch_progress_fn", None)
+        return (lambda done, total: fn(phase, done, total)) if fn else None
 
     @abc.abstractmethod
     def train_batch(self, batch) -> BatchResult:
@@ -354,6 +361,7 @@ class Trainer(abc.ABC):
             forward_fn: Callable[[Any], BatchResult],  # for each batch
             verbose=True,
             max_batches=None,
+            progress_fn=None,
     ) -> EpochResult:
         """
         one epoch
@@ -385,6 +393,8 @@ class Trainer(abc.ABC):
                 # pbar.set_description(f"{pbar_name} (Loss {batch_res.loss:.4f} | J_idx {batch_res.batch_accuracy:.4f})")  # give sth to show and update in progress
                 pbar.set_description(f"{pbar_name} (Loss {batch_res.loss:.4f})")
                 pbar.update()  # update the expected time
+                if progress_fn is not None:
+                    progress_fn(batch_idx + 1, num_batches)
 
                 # record, at the end of one batch
                 batch_losses.append(batch_res.loss)    # BatchResult

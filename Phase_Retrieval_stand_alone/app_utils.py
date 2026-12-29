@@ -1552,8 +1552,8 @@ def generate_training_data(param_dict: dict, out_dir: str, n_ims: int, stop_even
         io.imsave(os.path.join(x_dir, fname), im, check_contrast=False)
         labels_dict[fname] = (xyz_ids, blob3d)
         written += 1
-        if k % 100 == 0:
-            print(f"[TD] training image [{k} / {n_ims}]")
+        if (k + 1) % 20 == 0 or k + 1 == n_ims:
+            print(f"[TD] training image [{k + 1} / {n_ims}]")
 
     with open(y_pickle_path, "wb") as f:
         pickle.dump(labels_dict, f, protocol=pickle.HIGHEST_PROTOCOL)
@@ -1761,6 +1761,10 @@ def _make_post_epoch_fn(live_box, validate_ds, param_dict, t0, sample_viz_every_
         }
         avg_epoch_s = snapshot['elapsed_s'] / max(epoch, 1)
         snapshot['eta_s'] = avg_epoch_s * max(total_epochs - epoch, 0)
+        hms = lambda sec: time.strftime('%H:%M:%S', time.gmtime(sec))
+        print(f"[TRAIN] Epoch {epoch}/{total_epochs}: training loss {train_loss:,.1f}, "
+              f"validation loss {test_loss:,.1f}{' (new best, saved)' if is_best else ''}, "
+              f"learning rate {lr:.2g}, elapsed {hms(snapshot['elapsed_s'])}, about {hms(snapshot['eta_s'])} left")
 
         # a different validation frame every epoch (cycling), so the panel follows training
         if len(validate_ds) > 0:
@@ -1966,6 +1970,11 @@ def train_model(param_dict: dict, training_dict: dict, live_box: dict = None, st
                                    tv_z_weight=tv_z_weight)
 
     trainer = TorchTrainer(model, my_loss_func, optimizer, lr_scheduler=scheduler, device=device)
+    if live_box is not None:
+        # the epoch is recorded with each batch: live_box['epoch'] only advances after an epoch completes
+        trainer.batch_progress_fn = lambda phase, done, total: live_box.update(
+            batch_progress=(phase, done, total, live_box.get('epoch', 0) + 1))
+        live_box.update(epoch=start_epoch, total_epochs=start_epoch + num_epochs)
 
     if resume_checkpoint is not None:
         best_file_path = resume_checkpoint.get('file_name', None)

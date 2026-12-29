@@ -90,9 +90,15 @@ emission, 0.2 µm z-steps), so you only need to point the GUI at the files:
    folder**, select the calibration folder above. Choose `center_x477_y573_2um.tif` as the
    on-axis bead and click **Set as on-axis bead**. Leave NFP z-range, λ emission,
    d_min and d_max at their defaults.
-   *Optional:* to start phase retrieval from a tetrapod mask instead of a flat one, browse to
-   `Phase_Retrieval_stand_alone/demo_masks/tetrapod_mask_153x153.npy` under **Starting-guess
-   mask for phase retrieval (optional)** (sized for the default microscope parameters).
+   *Optional:* to start phase retrieval from a mask instead of a flat one, browse to one of
+   these under **Starting-guess mask for phase retrieval (optional)** (both sized for the
+   default microscope parameters):
+   - `Phase_Retrieval_stand_alone/demo_masks/warmup2000_mask_153x153.npy`: the mask from a
+     2000-epoch on-axis warm-up on this demo's calibration data, with all other settings at their defaults. It
+     reaches an on-axis loss of 4.4e-09, against 4.3e-07 for a flat start. This is the
+     recommended starting guess for the demo.
+   - `Phase_Retrieval_stand_alone/demo_masks/tetrapod_mask_153x153.npy`: a generic tetrapod
+     mask (on-axis loss 1.4e-07). It is a poor starting point for this demo.
 3. **Run:** click **Run Characterize PSF** and wait for phase retrieval to finish. The live
    window shows the fitted mask and the measured vs. simulated PSFs as it converges.
 4. **Generate Training Data:** the phase retrieval results load automatically, and the
